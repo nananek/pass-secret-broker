@@ -129,7 +129,7 @@ mod tests {
         let paths = Paths {
             runtime_dir: PathBuf::from("/run/user/1000/pass-secret-broker"),
             registry_dir: PathBuf::from("/run/user/1000/pass-secret-broker/registry"),
-            config_path: PathBuf::from("/home/u/.config/pass-secret-broker/apps.toml"),
+            config_path: PathBuf::from("/etc/pass-secret-broker/apps.toml"),
         };
         assert_eq!(
             paths.socket_path("joplin"),

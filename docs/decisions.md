@@ -130,3 +130,71 @@
     呼び出すだけで、リンクも同梱もしない。
 - Reason: broker 本体と計画中の Rust 依存は permissive license で揃う。
   GPL の provider は runtime dependency として分離できる。
+
+## ADR-011: provider の起動は start_command + provider-run で行う
+
+- Status: accepted
+- Decision: broker は config の `provider.start_command` を実行して provider を
+  起動する。既定は
+  `systemctl --user start pass-secret-provider@{app}.service`。
+  unit の `ExecStart` は `pass-secret-broker provider-run --app %i -- ...` とし、
+  この subcommand が private `dbus-daemon` と `pass-secret-service` を
+  supervise する。
+- Reason: 本番は systemd に lifecycle を任せ、テストと開発では同じ binary で
+  private bus を再現できる。`ExecStartPre` で `dbus-daemon` を fork すると
+  socket の所有と終了処理が曖昧になる。
+- Note: broker は起動コマンドが 2 秒以内に終了しない場合、supervise 型として
+  扱い、socket と name owner の出現を待つ。
+
+## ADR-012: raw body を `build_raw_body` で転送し、serial は高位から使う
+
+- Status: accepted
+- Decision: method call / reply / error / signal の body は deserialize せず、
+  `Message::body().data()` の bytes と signature、FD を
+  `MessageBuilder::build_raw_body` に渡して再構築する。
+  provider bus へ送る method call の serial は `0x8000_0000` から採番する。
+- Reason: Secret Service の signature を broker が解釈すると、未知の拡張や
+  将来の signature で互換性が壊れる。zbus は同じ connection で Hello /
+  AddMatch に serial を使うため、小さい serial を手動で使うと reply の
+  serial が衝突しうる。
+- Verification: unit test で `a{ss}`, `ao`, `ay`, variant、NO_REPLY_EXPECTED の
+  往復を確認した。
+
+## ADR-013: broker は name を譲らず、奪わない
+
+- Status: accepted
+- Decision: `org.freedesktop.secrets` の request では
+  `ALLOW_REPLACEMENT` と `REPLACE_EXISTING` を明示的に無効にし、
+  `DO_NOT_QUEUE` を使う。既に owner がいる場合は起動に失敗する。
+- Reason: zbus の `RequestNameFlags::default()` は
+  `ALLOW_REPLACEMENT | REPLACE_EXISTING | DO_NOT_QUEUE` であり、既定のまま
+  使うと 2 つ目の broker が 1 つ目を置き換えてしまう。name を失った broker が
+  動き続けると、どの provider にも転送されない状態を正常に見せてしまう。
+- Test: `second_broker_on_the_same_bus_fails`。
+
+## ADR-014: provider signal は app の caller にだけ unicast する
+
+- Status: accepted
+- Decision: provider bus の signal は、その app に解決された caller の
+  unique name 宛てに unicast する。caller は method call を転送したときに
+  記録し、`NameOwnerChanged` で消えたら削除する。
+- Reason: broadcast すると、ある app の Prompt / PropertiesChanged が
+  session bus 上の全 connection に届き、metadata の漏洩になる。
+- Limitation: broker 再起動後、まだ call していない caller には signal が
+  届かない。Secret Service の signal は call の前後関係で使われることが多く、
+  初期実装では許容する。
+
+## ADR-015: registry の読み書きを path traversal と symlink に対して固める
+
+- Status: accepted
+- Decision:
+  - app ID は `[A-Za-z0-9._-]`、先頭英数字、64 bytes 以下、`..` 禁止。
+  - registry dir は 0700、entry は 0600、書込みは同一 dir 内の temp + rename。
+  - 読み込みは `O_NOFOLLOW`、regular file、owner、4096 bytes 上限、
+    2 field 完全一致を要求する。
+  - malformed / symlink / foreign owner は「entry なし」ではなく deny。
+- Reason: app ID は socket 名と systemd instance 名になる。`../` を通すと
+  runtime dir 外の socket に接続させられる。symlink を辿ると sandbox から
+  見える場所を registry として読ませられる。
+- Threat model: 同一 UID の unsandboxed プロセスは registry を書ける。
+  これは ADR-006 の limitation と同じく対象外。
