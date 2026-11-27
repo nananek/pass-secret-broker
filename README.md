@@ -1,8 +1,8 @@
 # pass-secret-broker
 
-sandboxed desktop app ごとに Secret Service の item を分離する broker。
+sandboxed desktop app ごとに Secret Service の item を分離する broker です。
 
-**Status: 設計段階。実装はまだありません。**
+**Status: 設計段階です。実装はまだありません。**
 
 ## 問題
 
@@ -11,8 +11,7 @@ sandboxed desktop app ごとに Secret Service の item を分離する broker�
 Secret Service API には per-app ACL が無いため、session bus に到達できる
 アプリは `SearchItems` → `GetSecrets` で他のアプリの item も読める。
 
-現状 `--talk=org.freedesktop.secrets` を持つ wrapper は aria / discord /
-geary / joplin。Chromium など unsandboxed のアプリも同じ bus に居る。
+現状 `--talk=org.freedesktop.secrets` を持つ wrapper は aria / discord / geary / joplin である。Chromium など unsandboxed のアプリも同じ bus に居る。
 
 ## 方針
 
@@ -37,5 +36,5 @@ Notifications / portal / fcitx は壊さない。
 
 ## License
 
-MIT。`pass-secret-service` (GPL-3.0-or-later) は D-Bus 越しに別プロセスとして
+MIT とする。`pass-secret-service` (GPL-3.0-or-later) は D-Bus 越しに別プロセスとして
 呼び出すだけで、リンクも同梱もしない。

@@ -21,8 +21,8 @@ Notifications / portal / fcitx の経路は維持する。
 - session bus 全体を置き換える汎用 D-Bus proxy にはしない。
 - pass / GPG を置き換える新しい暗号 store は作らない。
 - 既存 secret の自動移行はしない。ユーザーが取り出して再入力する。
-- 同一 UID の unsandboxed プロセスからは守らない
-  (pass store / registry / config を読める時点で別の threat)。
+- 同一 UID の unsandboxed プロセスは対象外とする。pass store / registry /
+  config を読める時点で、別の脅威として扱う。
 - Secret Service の完全な仕様実装はしない。必要な範囲を透過転送する。
 
 ## 3. 全体構成
@@ -75,7 +75,7 @@ $XDG_RUNTIME_DIR/pass-secret-broker/registry/<pid>
 
 broker は D-Bus の sender unique name から
 `org.freedesktop.DBus.GetConnectionUnixProcessID(sender)` を呼び、
-返った PID で registry を引く。sender は app の `xdg-dbus-proxy` 接続。
+返った PID で registry を参照する。sender は app の `xdg-dbus-proxy` 接続を指す。
 
 - registry に無い PID → `org.freedesktop.DBus.Error.AccessDenied`
 - starttime 不一致 → `AccessDenied`
@@ -85,10 +85,10 @@ broker は D-Bus の sender unique name から
 
 - unsandboxed の app は registry を持たない。config の `[[direct]]`
   exe allowlist にあるものだけ app ID に map する。Thunar / GVfs は
-  これを使う。allowlist に無いもの (Chromium 等) は deny。
+  これを使う。allowlist に無いもの (Chromium 等) は拒否する。
 - exe allow は registry より弱い (同一 UID が同じ exe を exec できる)。
   sandbox 内の app は必ず registry 付き proxy 経由なので、exe 偽装の
-  影響は受けない。同一 UID の unsandboxed プロセスは threat model 外。
+  影響は受けない。同一 UID の unsandboxed プロセスは threat model 外とする。
 
 ## 5. broker の D-Bus 動作
 
@@ -106,7 +106,7 @@ broker は D-Bus の sender unique name から
 - Prompt / Session の object path は provider のものをそのまま使う。
   broker は path を書き換えない。
 - 未知の caller / provider 起動失敗 / 転送失敗はすべて D-Bus error として
-  caller に返す。共有 store への fallback はしない (fail-closed)。
+  caller に返す。共有 store への fallback はせず、fail-closed とする。
 
 ### 5.1 zbus で確認する点
 
@@ -120,8 +120,7 @@ Rust の `zbus` 6.5 は `MessageStream` で raw `Message` を読める。
 4. `SearchItems` / `GetSecrets` を実際の pass-secret-service 相手に往復する。
 
 zbus の `Message` / `MessageBuilder` で任意 body の再構築が難しい場合は、
-C/GDBus の `g_dbus_connection_add_filter` に切り替える。Go には戻さない
-(理由は ADR-003)。
+C/GDBus の `g_dbus_connection_add_filter` に切り替える。Go には戻さない。理由は ADR-003 にある。
 
 ## 6. provider
 
@@ -134,7 +133,7 @@ app ごとに `pass-secret-service` を 1 つ起動する。
 - provider の `org.freedesktop.secrets` は private bus 上だけ。
   session bus には出さない。
 
-systemd-user template を想定:
+systemd-user template を想定する。
 
 ```
 pass-secret-provider@.service
@@ -183,7 +182,7 @@ broker は app ID の allowlist を持つ。
   `[[direct]]` の exe で判定する。
 - config は dotfiles 側で管理する想定 (`~/.config` 配下)。
 - root 所有にするかは運用で決める。同一 UID の unsandboxed からは
-  config を守れない (threat model 外)。
+  config を守れない。threat model 外とする。
 
 ## 8. 既存 secret の取り出しと移行
 
@@ -200,7 +199,7 @@ broker は app ID の allowlist を持つ。
 | Thunar / GVfs | `<smb-user>_<host>_*` (ローカル名は省略) |
 | agy / Antigravity | `password_for_antigravity_on_gemini_*` |
 
-取り出し:
+取り出す方法は次のとおりである。
 
 ```sh
 pass ls secret-service/Default
@@ -208,8 +207,7 @@ pass show secret-service/Default/<entry>
 ```
 
 GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入力する。
-自動移行ツールは初期実装では作らない。移行確認後に旧 entry を削除する
-(削除は手動。broker は旧 store を触らない)。
+自動移行ツールは初期実装では作らない。移行確認後に旧 entry を削除する。削除は手動で行い、broker は旧 store を変更しない。
 
 ## 9. 対象アプリと初期ロールアウト
 
@@ -222,7 +220,7 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 ### 9.2 次
 
 - `thunar` / `gvfsd`: unsandboxed の SMB credential。`[[direct]]` exe rule で
-  `thunar` store に map する。SMB mount は移行後に再入力が必要。
+  `thunar` store に map する。SMB mount は移行後に再入力が必要である。
 - `aria` (`com.poppingmoon.aria`)
 - `discord`
 - `agy` / Antigravity (実際の起動経路を確認してから)

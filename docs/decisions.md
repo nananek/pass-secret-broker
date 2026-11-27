@@ -1,6 +1,6 @@
 # 決定事項 (ADR)
 
-設計段階の決定。実装で覆す場合はこのファイルを更新する。
+このファイルは設計段階の決定を記録する。実装で覆す場合は更新する。
 
 ## ADR-001: 名前は `pass-secret-broker`
 
@@ -81,7 +81,7 @@
 - Reason: Secret Service の呼び出し元は app 本体ではなく proxy 接続なので、
   app の PID では特定できない。PID 再利用対策に starttime を併用する。
 - Limitation: 同一 UID の unsandboxed プロセスは registry を偽装できる。
-  これは threat model 外。
+  これは threat model 外とする。
 
 ## ADR-007: 既存 secret は再入力。取り出しは pass で行う
 
@@ -90,7 +90,7 @@
   `pass show secret-service/Default/<entry>` で取り出し、各 app の新 store に
   再入力する。
 - Reason: item の attribute / label だけから app と用途を完全に自動判定するのは
-  危険。誤移行で secret を別 app に渡すより、再入力の方が安全。
+  危険である。誤移行で secret を別 app に渡すより、再入力の方が安全である。
 - Follow-up: 移行確認後に旧 `Default/` の entry を手動で削除する。
 
 ## ADR-008: 配布は新 repo + `[nekono]` package + ansible units
@@ -113,10 +113,9 @@
   `exe` → app ID を明示 map し、専用 store を使う。sender が registry 付きの
   `xdg-dbus-proxy` なら registry を優先し、registry が無い場合だけ exe で判定する。
 - Reason: Thunar の SMB login credential を deny すると SMB mount が壊れる。
-  既存 wrapper を持たない app にも移行経路が必要。
+  既存 wrapper を持たない app にも移行経路が必要である。
 - Limitation: 同一 UID の unsandboxed プロセスは allowlist の exe を exec
-  できる。threat model 外。sandbox 内の app は必ず registry 付き proxy 経由
-  なので、exe 偽装の影響を受けない。
+  できる。threat model 外とする。sandbox 内の app は必ず registry 付き proxy 経由なので、exe 偽装の影響を受けない。
 
 ## ADR-010: license は MIT
 

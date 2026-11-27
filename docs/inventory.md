@@ -1,10 +1,10 @@
 # 現状インベントリ (2026-11-28)
 
-この文書は設計時点の観測記録。secret の値は含めない。
+この文書は設計時点の観測を記録したものである。secret の値は含めない。
 
 ## 1. `--talk=org.freedesktop.secrets` を持つ wrapper
 
-`~/.dotfiles/bin/` を grep した結果:
+`~/.dotfiles/bin/` を grep した結果、次の wrapper が見つかった。
 
 - `aria`
 - `discord`
@@ -18,15 +18,12 @@
 
 - Chromium: 現状 wrapper 無し。session bus に直接到達できるため、
   `org.freedesktop.secrets` を使う場合は broker から deny される
-  (必要なら wrapper 追加)。
+  (必要なら wrapper を追加する)。
 - `agy` / Antigravity: 起動経路は未確認。pass store に
   `password_for_antigravity_on_gemini_*` があるため、Secret Service を
   使っている可能性が高い。wrapper / 起動経路を確認してから registry に
   追加する。
-- Thunar / GVfs: SMB mount の login credential を libsecret 経由で使う。
-  現状 unsandboxed。broker 導入時に deny すると SMB mount が壊れるため、
-  `exe` allow rule で `thunar` / `gvfsd` を `thunar` app に map し、
-  専用 store へ移行する (ADR-009)。
+- Thunar / GVfs: SMB mount の login credential を libsecret 経由で使う。現状は unsandboxed である。broker 導入時に拒否すると SMB mount が壊れるため、`exe` allow rule で `thunar` / `gvfsd` を `thunar` app に map し、専用 store へ移行する (ADR-009)。
 
 ## 3. 既存の共有 store
 
@@ -46,8 +43,7 @@ systemd unit で `~/.password-store/secret-service` だけが bind されてい�
 | `Default/keyring_https_github_com_<owner>_copilot_cli_*` | Copilot CLI |
 | `Default/password_for_antigravity_on_gemini__*` | agy / Antigravity (別 entry) |
 
-`Default/attributes.redb` / `collections.redb` は pass-secret-service の
-metadata。値は GPG 暗号化された `.gpg` ファイル。
+`Default/attributes.redb` / `collections.redb` は pass-secret-service の metadata である。値は GPG 暗号化された `.gpg` ファイルである。
 
 `<smb-user>` / `<host>` はローカルのユーザー名・ホスト名なので記載しない。
 filename / label に user@host が入る = **secret だけでなく metadata も
