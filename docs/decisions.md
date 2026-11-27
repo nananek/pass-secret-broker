@@ -66,7 +66,7 @@
 - Status: accepted
 - Decision: registry に無い caller、starttime 不一致、config に無い app は
   `AccessDenied`。共有 store への fallback はしない。
-- Rejected: 未対応 app を旧共有 store に流す
+- Rejected: 未対応 app を旧共有 store に転送する
   - 移行は楽だが、分離が済んでいない app が残ることを見落とす。
 - Reason: セキュリティ機能は「設定し忘れ」で穴が開かない方がよい。
   Chromium などは wrapper を追加するまで secrets を使えない。
@@ -103,7 +103,7 @@
   - dotfiles 側は wrapper の registry 登録と `apps.toml`
 - Reason: 常駐 daemon を `/usr/local/bin` の手置きにせず、パッケージとして
   バージョン管理する。unit は ansible の既存規約に合わせる。
-- Open: remote visibility / license / Cargo source pin。
+- Open: Cargo source pin。
 
 ## ADR-009: unsandboxed desktop app は exe allowlist で map
 
@@ -111,9 +111,23 @@
 - Decision: Thunar / GVfs など sandbox 外の desktop app は、
   `~/.config/pass-secret-broker/apps.toml` の `[[direct]]` で
   `exe` → app ID を明示 map し、専用 store を使う。sender が registry 付きの
-  `xdg-dbus-proxy` なら registry を優先し、registry が無い場合だけ exe を見る。
+  `xdg-dbus-proxy` なら registry を優先し、registry が無い場合だけ exe で判定する。
 - Reason: Thunar の SMB login credential を deny すると SMB mount が壊れる。
   既存 wrapper を持たない app にも移行経路が必要。
 - Limitation: 同一 UID の unsandboxed プロセスは allowlist の exe を exec
   できる。threat model 外。sandbox 内の app は必ず registry 付き proxy 経由
   なので、exe 偽装の影響を受けない。
+
+## ADR-010: license は MIT
+
+- Status: accepted
+- Decision: この repo の license は MIT。
+- Dependency check:
+  - `zbus` 6.5: MIT
+  - `async-io`: Apache-2.0 OR MIT
+  - `serde` / `clap` / `toml`: MIT OR Apache-2.0
+  - `tracing`: MIT
+  - `pass-secret-service`: GPL-3.0-or-later。broker は D-Bus 越しに別プロセスとして
+    呼び出すだけで、リンクも同梱もしない。
+- Reason: broker 本体と計画中の Rust 依存は permissive license で揃う。
+  GPL の provider は runtime dependency として分離できる。

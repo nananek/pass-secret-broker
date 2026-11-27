@@ -1,5 +1,14 @@
 # pass-secret-broker 設計
 
+## 用語
+
+- **broker**: session bus の `org.freedesktop.secrets` を所有し、呼び出し元の app を判定して provider に転送するプロセス。
+- **provider**: app ごとに起動する `pass-secret-service`。private bus 上でだけ Secret Service を提供する。
+- **store**: `pass` が管理する GPG 暗号化ファイルのディレクトリ。ここでは app ごとに分ける。
+- **item**: Secret Service が管理する 1 件の secret。label と attribute を持つ。
+- **Secret Service**: libsecret / keytar が使う D-Bus API。`org.freedesktop.secrets`。
+- **xdg-dbus-proxy**: sandbox 内の app に、許可した service だけを見せる D-Bus proxy。
+
 ## 1. 目的
 
 sandbox されたデスクトップアプリごとに Secret Service の item を分離する。
@@ -91,7 +100,7 @@ broker は D-Bus の sender unique name から
   reply として返す。
 - provider が返す signal (PropertiesChanged 等) は、その provider に
   map された app の接続に転送する。初期実装では必要な signal だけを
-  通し、それ以外は落とす。
+  通し、それ以外は破棄する。
 - `org.freedesktop.DBus.Peer` / `Introspectable` も provider に転送する。
   broker 自身の introspection は最小限にする。
 - Prompt / Session の object path は provider のものをそのまま使う。
@@ -171,7 +180,7 @@ broker は app ID の allowlist を持つ。
 
 - config に無い app ID は deny。
 - registry 付きの sender は registry を優先し、registry が無い場合だけ
-  `[[direct]]` の exe を見る。
+  `[[direct]]` の exe で判定する。
 - config は dotfiles 側で管理する想定 (`~/.config` 配下)。
 - root 所有にするかは運用で決める。同一 UID の unsandboxed からは
   config を守れない (threat model 外)。
@@ -257,8 +266,8 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 | registry の starttime 不一致 | `AccessDenied` |
 | app が config に無い | `AccessDenied` |
 | provider が未起動 | 起動を試みる。失敗したら D-Bus error |
-| provider が途中で死ぬ | 次の call で再起動。失敗したら error |
-| broker が死ぬ | 全 app の secrets が error。共有 store へ fallback しない |
+| provider が途中で停止する | 次の call で再起動。失敗したら error |
+| broker が停止する | 全 app の secrets が error。共有 store へ fallback しない |
 | broker 再起動 | registry は残る。provider は再起動 |
 
 ## 12. 配布
@@ -300,7 +309,7 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 
 - registry 無しの client が deny される
 - 古い registry entry が無視される
-- provider が落ちている時に共有 store へ fallback しない
+- provider が停止している時に共有 store へ fallback しない
 
 ## 14. 未解決事項
 
@@ -314,5 +323,4 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 - Chromium / agy など unsandboxed app の扱い
 - `[[direct]]` exe allow の threat model (同一 UID の exec 偽装)
 - 旧共有 store の entry 削除のタイミングと手順
-- repo の license / remote visibility
 - `[nekono]` package の source pin と Cargo.lock の扱い

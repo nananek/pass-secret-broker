@@ -16,7 +16,7 @@ geary / joplin。Chromium など unsandboxed のアプリも同じ bus に居る
 
 ## 方針
 
-`pass-secret-broker` が session bus の `org.freedesktop.secrets` を握り、
+`pass-secret-broker` が session bus の `org.freedesktop.secrets` を所有し、
 呼び出し元の `xdg-dbus-proxy` PID から app を特定して、app 専用の
 `pass-secret-service` (private bus + 専用 store) に転送する。
 
@@ -34,3 +34,8 @@ Notifications / portal / fcitx は壊さない。
 - binary / service: `pass-secret-broker`
 - runtime dir: `$XDG_RUNTIME_DIR/pass-secret-broker/`
 - 実装言語: Rust + zbus (予定。設計参照)
+
+## License
+
+MIT。`pass-secret-service` (GPL-3.0-or-later) は D-Bus 越しに別プロセスとして
+呼び出すだけで、リンクも同梱もしない。
