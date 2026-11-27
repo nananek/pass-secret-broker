@@ -1,0 +1,152 @@
+use std::sync::Arc;
+
+use tracing::{debug, warn};
+use zbus::{
+    fdo::DBusProxy,
+    names::{BusName, UniqueName},
+    Connection,
+};
+
+use crate::{config::Config, procfs, registry::Registry, Result};
+
+/// Resolves a D-Bus sender to a configured app id.
+///
+/// Order is fixed by ADR-006 and ADR-009:
+///   1. registry entry for the sender's process (sandbox wrapper), else
+///   2. `[[direct]]` executable allowlist (unsandboxed desktop apps),
+///   3. otherwise deny.
+///
+/// A present-but-invalid registry entry is a deny, not a fallback: a wrapper
+/// that wrote a bad entry must be fixed, and silently falling back to the exe
+/// rule would make the sandbox path weaker than the unsandboxed one.
+#[derive(Clone)]
+pub struct CallerResolver {
+    config: Arc<Config>,
+    registry: Registry,
+    dbus: DBusProxy<'static>,
+}
+
+impl CallerResolver {
+    pub async fn new(
+        connection: &Connection,
+        config: Arc<Config>,
+        registry: Registry,
+    ) -> Result<Self> {
+        let dbus = DBusProxy::new(connection).await?;
+        Ok(Self {
+            config,
+            registry,
+            dbus,
+        })
+    }
+
+    /// Returns the app id, or `None` for any fail-closed denial. Internal
+    /// failures are logged and also become `None`, so a broker bug cannot turn
+    /// into an allow.
+    pub async fn resolve(
+        &self,
+        sender: &UniqueName<'_>,
+    ) -> Option<String> {
+        let bus_name = match BusName::try_from(sender.as_str()) {
+            Ok(name) => name.to_owned(),
+            Err(e) => {
+                warn!("cannot construct bus name for {sender}: {e}");
+                return None;
+            }
+        };
+
+        let pid = match self
+            .dbus
+            .get_connection_unix_process_id(bus_name)
+            .await
+        {
+            Ok(pid) => pid,
+            Err(e) => {
+                warn!("GetConnectionUnixProcessID failed for {sender}: {e}");
+                return None;
+            }
+        };
+
+        if pid == 0 {
+            warn!("caller {sender} reported pid 0");
+            return None;
+        }
+
+        match self.registry.lookup(pid) {
+            Ok(Some(entry)) => {
+                if !self.config.allows_app(&entry.app) {
+                    warn!(
+                        "registry maps pid {pid} to app '{}' which is not configured",
+                        entry.app
+                    );
+                    return None;
+                }
+                debug!("pid {pid} resolved via registry to '{}'", entry.app);
+                return Some(entry.app);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                // Do not fall through to the exe allowlist.
+                warn!("registry lookup failed for pid {pid}: {e}");
+                return None;
+            }
+        }
+
+        let exe = match procfs::exe_path_checked(pid) {
+            Ok(exe) => exe,
+            Err(e) => {
+                debug!("cannot resolve exe for pid {pid}: {e}");
+                return None;
+            }
+        };
+
+        match self.config.direct_app_for_exe(&exe) {
+            Some(app) => {
+                debug!(
+                    "pid {pid} resolved via exe {} to '{app}'",
+                    exe.display()
+                );
+                Some(app.to_string())
+            }
+            None => {
+                debug!(
+                    "pid {pid} ({}) is not registered and has no direct rule",
+                    exe.display()
+                );
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn direct_rule_matches_only_exact_path() {
+        let cfg = Config::parse(
+            r#"
+            [apps.thunar]
+            [[direct]]
+            exe = "/usr/bin/thunar"
+            app = "thunar"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.direct_app_for_exe(&PathBuf::from("/usr/bin/thunar")),
+            Some("thunar")
+        );
+        assert_eq!(
+            cfg.direct_app_for_exe(&PathBuf::from("/usr/bin/thunar-evil")),
+            None
+        );
+        assert_eq!(
+            cfg.direct_app_for_exe(&PathBuf::from("/tmp/thunar")),
+            None
+        );
+    }
+}
