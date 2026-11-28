@@ -63,6 +63,15 @@ fn build_config(apps: &[&str], extra: &str, start_command: Option<&str>) -> Stri
     config
 }
 
+fn internal_config(apps: &[&str]) -> String {
+    let broker = broker_bin();
+    let start = format!(
+        r#"["{}","provider-run","--die-with-parent","--app","{{app}}","--","{}","provider","--app","{{app}}","--store","{{tmp}}/store-{{app}}"]"#,
+        broker, broker
+    );
+    build_config(apps, "", Some(&start))
+}
+
 struct TestEnv {
     _tmp: TempDir,
     runtime: PathBuf,
@@ -83,8 +92,28 @@ impl TestEnv {
         fs::create_dir(&runtime).map_err(|e| e.to_string())?;
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))
             .map_err(|e| e.to_string())?;
+        let fake_bin = tmp.path().join("bin");
+        fs::create_dir(&fake_bin).map_err(|e| e.to_string())?;
+        let fake_gpg = fake_bin.join("gpg");
+        fs::write(
+            &fake_gpg,
+            "#!/bin/sh\ncase \" $* \" in\n  *--encrypt*) data=$(cat); printf 'ENC:%s' \"$data\" ;;\n  *--decrypt*) data=$(cat); printf '%s' \"${data#ENC:}\" ;;\n  *) exit 9 ;;\nesac\n",
+        )
+        .map_err(|e| e.to_string())?;
+        fs::set_permissions(&fake_gpg, fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        let path_with_fake = format!(
+            "{}:{}",
+            fake_bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
         let config_path = tmp.path().join("apps.toml");
-        fs::write(&config_path, config).map_err(|e| e.to_string())?;
+        let config = config.replace(
+            "{tmp}",
+            tmp.path().to_str().ok_or("temp path is not UTF-8")?,
+        );
+        fs::write(&config_path, &config).map_err(|e| e.to_string())?;
 
         let mut bus = Command::new("dbus-daemon")
             .args(["--session", "--print-address=1", "--nofork"])
@@ -111,6 +140,7 @@ impl TestEnv {
             .env("DBUS_SESSION_BUS_ADDRESS", &address)
             .env("PASS_SECRET_BROKER_RUNTIME_DIR", &runtime)
             .env("PASS_SECRET_BROKER_CONFIG", &config_path)
+            .env("PATH", &path_with_fake)
             .env("RUST_LOG", "pass_secret_broker=debug")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -146,6 +176,18 @@ impl TestEnv {
 
     fn log(&self) -> String {
         fs::read_to_string(&self.broker_log).unwrap_or_default()
+    }
+
+    fn create_store(&self, app: &str) {
+        let path = self._tmp.path().join(format!("store-{app}"));
+        fs::create_dir(&path).expect("create store");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod store");
+    }
+
+    fn seed_gpg_id(&self, app: &str) {
+        let path = self._tmp.path().join(format!("store-{app}/.gpg-id"));
+        fs::write(&path, "test@example.invalid\n").expect("write .gpg-id");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod .gpg-id");
     }
 
     fn command(&self) -> Command {
@@ -541,6 +583,171 @@ fn second_broker_on_the_same_bus_fails() {
         "second broker kept running instead of failing on the name conflict"
     );
     assert!(!status.unwrap().success(), "second broker reported success");
+}
+
+#[test]
+fn internal_provider_collection_is_scoped_to_the_app() {
+    let env = TestEnv::new(&internal_config(&["joplin", "geary"]));
+    env.create_store("joplin");
+    env.create_store("geary");
+
+    let before = env.client(&["--app", "joplin", "--register", "collections"]);
+    assert!(
+        before.contains("/org/freedesktop/secrets/collection/Default"),
+        "joplin did not see Default: {before}"
+    );
+
+    let created = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "create-collection",
+        "--label",
+        "../../store-geary/evil",
+        "--alias",
+        "my_alias",
+    ]);
+    assert!(created.starts_with("CREATED "), "{created}");
+    assert!(
+        !env._tmp.path().join("store-geary/evil").exists(),
+        "joplin created a collection in geary's store"
+    );
+
+    let after = env.client(&["--app", "joplin", "--register", "collections"]);
+    let geary = env.client(&["--app", "geary", "--register", "collections"]);
+    let created_path = created.split_whitespace().nth(1).unwrap();
+    assert!(after.contains(created_path), "{after}");
+    assert!(!geary.contains(created_path), "{geary}");
+    assert!(geary.contains("/org/freedesktop/secrets/collection/Default"));
+}
+
+#[test]
+fn internal_provider_items_are_scoped_to_the_app() {
+    let env = TestEnv::new(&internal_config(&["joplin", "geary"]));
+    env.create_store("joplin");
+    env.create_store("geary");
+    env.seed_gpg_id("joplin");
+    env.seed_gpg_id("geary");
+
+    let created = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "create-item",
+        "--collection",
+        "/org/freedesktop/secrets/collection/Default",
+        "--label",
+        "Joplin secret",
+        "--secret",
+        "joplin-value",
+        "--attr",
+        "application=joplin",
+    ]);
+    assert!(created.starts_with("ITEM "), "{created}");
+    let item = created.split_whitespace().nth(1).unwrap();
+
+    let own = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "get-secret-internal",
+        "--path",
+        item,
+    ]);
+    assert_eq!(own.trim(), "SECRET text/plain joplin-value");
+
+    let other = env.client(&[
+        "--app",
+        "geary",
+        "--register",
+        "get-secret-internal",
+        "--path",
+        item,
+    ]);
+    assert!(
+        other.contains("ERROR") && !other.contains("joplin-value"),
+        "cross-app item read was not denied: {other}"
+    );
+
+    let geary_search = env.client(&["--app", "geary", "--register", "search"]);
+    assert!(
+        !geary_search.contains(item),
+        "geary saw joplin's item: {geary_search}"
+    );
+}
+
+#[test]
+fn internal_provider_accepts_dh_session() {
+    let env = TestEnv::new(&internal_config(&["joplin"]));
+    env.create_store("joplin");
+    let out = env.client(&["--app", "joplin", "--register", "check-dh"]);
+    assert_eq!(out.trim(), "DH 128", "{out}");
+}
+
+#[test]
+fn internal_provider_labels_never_become_paths() {
+    let env = TestEnv::new(&internal_config(&["joplin"]));
+    env.create_store("joplin");
+
+    for label in ["bad:name", "../evil", "with space"] {
+        let out = env.client(&[
+            "--app",
+            "joplin",
+            "--register",
+            "create-collection",
+            "--label",
+            label,
+        ]);
+        assert!(out.starts_with("CREATED "), "{label}: {out}");
+        assert!(
+            !env._tmp.path().join(label).exists(),
+            "{label} became a filesystem path"
+        );
+    }
+
+    let out = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "create-collection",
+        "--no-label",
+    ]);
+    assert!(out.starts_with("CREATED "), "{out}");
+    assert!(
+        !env._tmp
+            .path()
+            .join("store-joplin/Untitled Collection")
+            .exists(),
+        "missing label became a directory"
+    );
+
+    let store = env._tmp.path().join("store-joplin");
+    assert!(store.join("Default").is_dir());
+    assert!(
+        !store.join("secret-service").exists(),
+        "legacy nested secret-service directory was created"
+    );
+}
+
+#[test]
+fn internal_provider_rejects_absolute_collection_labels() {
+    let env = TestEnv::new(&internal_config(&["joplin"]));
+    env.create_store("joplin");
+
+    let escaped = env._tmp.path().join("absolute-escaped");
+    let out = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "create-collection",
+        "--label",
+        escaped.to_str().unwrap(),
+    ]);
+    assert!(out.starts_with("CREATED "), "{out}");
+    assert!(
+        !escaped.exists(),
+        "absolute collection label escaped the store"
+    );
 }
 
 #[test]

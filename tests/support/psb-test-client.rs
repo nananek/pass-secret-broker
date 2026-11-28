@@ -10,10 +10,10 @@ mod imp {
 
     use clap::{Parser, Subcommand};
     use futures_util::StreamExt;
-    use pass_secret_broker::{paths::Paths, registry::Registry};
+    use pass_secret_broker::{paths::Paths, registry::Registry, secret_service::transfer::Secret};
     use zbus::{
         message::{Flags, Message, Type},
-        Connection, MatchRule, MessageStream, OwnedObjectPath, Variant,
+        Array, Connection, MatchRule, MessageStream, OwnedObjectPath, OwnedVariant, Variant,
     };
 
     #[derive(Debug, Parser)]
@@ -47,6 +47,36 @@ mod imp {
         Complex,
         EchoVariant,
         NoReply,
+        /// Print collection object paths from the Service.Collections property.
+        Collections,
+        /// Create a collection with an explicit label.
+        CreateCollection {
+            #[arg(long, default_value = "label")]
+            label: String,
+            #[arg(long, default_value = "")]
+            alias: String,
+            /// Omit the Label property entirely.
+            #[arg(long)]
+            no_label: bool,
+        },
+        /// Create an item using a plain session.
+        CreateItem {
+            #[arg(long)]
+            collection: String,
+            #[arg(long, default_value = "item")]
+            label: String,
+            #[arg(long, default_value = "value")]
+            secret: String,
+            #[arg(long = "attr", value_name = "K=V")]
+            attrs: Vec<String>,
+        },
+        /// Read an item using a plain session.
+        GetSecretInternal {
+            #[arg(long)]
+            path: String,
+        },
+        /// Open a DH session and print the server public key length.
+        CheckDh,
         /// Subscribe to Ping, register the caller, trigger Emit, then print
         /// every signal received for --listen-ms.
         WatchEmit {
@@ -59,6 +89,70 @@ mod imp {
             #[arg(long, default_value_t = 1200)]
             listen_ms: u64,
         },
+    }
+
+    async fn open_plain(connection: &Connection) -> Result<OwnedObjectPath, String> {
+        let reply = connection
+            .call_method(
+                Some("org.freedesktop.secrets"),
+                "/org/freedesktop/secrets",
+                Some("org.freedesktop.Secret.Service"),
+                "OpenSession",
+                &("plain", Variant::from("")),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let (_output, path): (OwnedVariant, OwnedObjectPath) =
+            reply.body().deserialize().map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+
+    async fn create_item(
+        connection: &Connection,
+        collection: &str,
+        label: &str,
+        secret: &str,
+        attrs: &[String],
+    ) -> Result<OwnedObjectPath, String> {
+        let session = open_plain(connection).await?;
+        let mut properties: HashMap<String, OwnedVariant> = HashMap::new();
+        properties.insert(
+            "org.freedesktop.Secret.Item.Label".into(),
+            Variant::from(label)
+                .try_to_owned()
+                .map_err(|e| e.to_string())?,
+        );
+        let mut attributes: HashMap<String, String> = HashMap::new();
+        for attr in attrs {
+            let (key, value) = attr
+                .split_once('=')
+                .ok_or_else(|| format!("bad attribute {attr}"))?;
+            attributes.insert(key.to_string(), value.to_string());
+        }
+        properties.insert(
+            "org.freedesktop.Secret.Item.Attributes".into(),
+            OwnedVariant::from(attributes),
+        );
+        let secret = Secret {
+            session: session.clone(),
+            parameters: Vec::new(),
+            value: secret.as_bytes().to_vec(),
+            content_type: "text/plain".into(),
+        };
+        let collection = OwnedObjectPath::try_from(collection).map_err(|e| e.to_string())?;
+        let reply = connection
+            .call_method(
+                Some("org.freedesktop.secrets"),
+                collection,
+                Some("org.freedesktop.Secret.Collection"),
+                "CreateItem",
+                &(properties, secret, false),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let (path, _prompt): (OwnedObjectPath, OwnedObjectPath) =
+            reply.body().deserialize().map_err(|e| e.to_string())?;
+        Ok(path)
     }
 
     pub fn main() {
@@ -241,6 +335,134 @@ mod imp {
                 connection.flush().await?;
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 println!("SENT");
+            }
+            Mode::Collections => {
+                let reply = connection
+                    .call_method(
+                        Some("org.freedesktop.secrets"),
+                        "/org/freedesktop/secrets",
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Get",
+                        &("org.freedesktop.Secret.Service", "Collections"),
+                    )
+                    .await;
+                match reply {
+                    Ok(msg) => {
+                        let (value,): (OwnedVariant,) = msg.body().deserialize()?;
+                        let array = value.downcast_ref::<Array>().map_err(|e| e.to_string())?;
+                        let paths: Vec<OwnedObjectPath> =
+                            Vec::try_from(array).map_err(|e| e.to_string())?;
+                        println!(
+                            "COLLECTIONS {}",
+                            paths
+                                .iter()
+                                .map(|p| p.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        );
+                    }
+                    Err(e) => print_error(e),
+                }
+            }
+            Mode::CreateCollection {
+                label,
+                alias,
+                no_label,
+            } => {
+                let mut properties: HashMap<String, OwnedVariant> = HashMap::new();
+                if !no_label {
+                    properties.insert(
+                        "org.freedesktop.Secret.Collection.Label".into(),
+                        Variant::from(label)
+                            .try_to_owned()
+                            .map_err(|e| e.to_string())?,
+                    );
+                }
+                let reply = connection
+                    .call_method(
+                        Some("org.freedesktop.secrets"),
+                        "/org/freedesktop/secrets",
+                        Some("org.freedesktop.Secret.Service"),
+                        "CreateCollection",
+                        &(properties, alias),
+                    )
+                    .await;
+                match reply {
+                    Ok(msg) => {
+                        let (path, prompt): (OwnedObjectPath, OwnedObjectPath) =
+                            msg.body().deserialize()?;
+                        println!("CREATED {path} {prompt}");
+                    }
+                    Err(e) => print_error(e),
+                }
+            }
+            Mode::CreateItem {
+                collection,
+                label,
+                secret,
+                attrs,
+            } => match create_item(&connection, &collection, &label, &secret, &attrs).await {
+                Ok(path) => println!("ITEM {path}"),
+                Err(e) => println!("ERROR {e}"),
+            },
+            Mode::GetSecretInternal { path } => {
+                let session = match open_plain(&connection).await {
+                    Ok(session) => session,
+                    Err(e) => {
+                        println!("ERROR {e}");
+                        return Ok(());
+                    }
+                };
+                let path = match OwnedObjectPath::try_from(path.as_str()) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        println!("ERROR {e}");
+                        return Ok(());
+                    }
+                };
+                let reply = connection
+                    .call_method(
+                        Some("org.freedesktop.secrets"),
+                        path,
+                        Some("org.freedesktop.Secret.Item"),
+                        "GetSecret",
+                        &(session,),
+                    )
+                    .await;
+                match reply {
+                    Ok(msg) => {
+                        let (secret,): (Secret,) = msg.body().deserialize()?;
+                        println!(
+                            "SECRET {} {}",
+                            secret.content_type,
+                            String::from_utf8_lossy(&secret.value)
+                        );
+                    }
+                    Err(e) => print_error(e),
+                }
+            }
+            Mode::CheckDh => {
+                let mut public = vec![0u8; 128];
+                public[127] = 2;
+                let reply = connection
+                    .call_method(
+                        Some("org.freedesktop.secrets"),
+                        "/org/freedesktop/secrets",
+                        Some("org.freedesktop.Secret.Service"),
+                        "OpenSession",
+                        &("dh-ietf1024-sha256-aes128-cbc-pkcs7", Variant::from(public)),
+                    )
+                    .await;
+                match reply {
+                    Ok(msg) => {
+                        let (value, _session): (OwnedVariant, OwnedObjectPath) =
+                            msg.body().deserialize()?;
+                        let array = value.downcast_ref::<Array>().map_err(|e| e.to_string())?;
+                        let bytes: Vec<u8> = Vec::try_from(array).map_err(|e| e.to_string())?;
+                        println!("DH {}", bytes.len());
+                    }
+                    Err(e) => print_error(e),
+                }
             }
             Mode::WatchEmit { listen_ms } => {
                 let rule = MatchRule::builder()
