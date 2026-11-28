@@ -1,53 +1,56 @@
 # pass-secret-broker 設計
 
-## 用語
-
-- **broker**: session bus の `org.freedesktop.secrets` を所有し、呼び出し元の app を判定して provider に転送するプロセス。
-- **provider**: app ごとに起動する `pass-secret-service`。private bus 上でだけ Secret Service を提供する。
-- **store**: `pass` が管理する GPG 暗号化ファイルのディレクトリ。ここでは app ごとに分ける。
-- **item**: Secret Service が管理する 1 件の secret。label と attribute を持つ。
-- **Secret Service**: libsecret / keytar が使う D-Bus API。`org.freedesktop.secrets`。
-- **xdg-dbus-proxy**: sandbox 内の app に、許可した service だけを見せる D-Bus proxy。
-
 ## 1. 目的
 
 sandbox されたデスクトップアプリごとに Secret Service の item を分離する。
 アプリ A が `SearchItems` / `GetSecrets` でアプリ B の item を読めない状態を
-作りつつ、現在の `xdg-dbus-proxy` ベースの sandbox と、
+作りつつ、既存の `xdg-dbus-proxy` ベースの sandbox と、
 Notifications / portal / fcitx の経路は維持する。
+
+pass の保存と復号もこのリポジトリで実装する。外部の
+`pass-secret-service` は使わない。理由は、外部 provider の
+`CreateCollection` が label をそのままファイルパスに使い、app A の
+provider から app B の store を作れることをレビューで確認したためである
+(ADR-016)。
 
 ## 2. 非目的
 
 - session bus 全体を置き換える汎用 D-Bus proxy にはしない。
-- pass / GPG を置き換える新しい暗号 store は作らない。
+- pass / GPG を置き換える新しい暗号 store は作らない。GPG は外部コマンドと
+  gpg-agent を使う。
 - 既存 secret の自動移行はしない。ユーザーが取り出して再入力する。
 - 同一 UID の unsandboxed プロセスは対象外とする。pass store / registry /
   config を読める時点で、別の脅威として扱う。
-- Secret Service の完全な仕様実装はしない。必要な範囲を透過転送する。
+- Secret Service の完全な仕様実装はしない。libsecret / keytar が使う範囲を
+  実装し、未対応は明示的な D-Bus error にする。
+- Prompt / Lock の対話 UI は初期実装では作らない。
 
 ## 3. 全体構成
 
 ```
 app (bwrap)
   └─ DBUS_SESSION_BUS_ADDRESS=$XDG_RUNTIME_DIR/bus
-        │  (xdg-dbus-proxy。既存の per-app proxy)
+        │  (既存の per-app xdg-dbus-proxy)
         ├─ org.freedesktop.Notifications / portal / fcitx
         │     └─ host session bus
         └─ org.freedesktop.secrets
-              └─ pass-secret-broker (session bus の name owner)
-                    ├─ caller PID → app ID (registry)
+              └─ pass-secret-broker serve (session bus の name owner)
+                    ├─ caller PID + starttime → app ID (registry)
                     ├─ policy (fail-closed)
-                    └─ app 専用 pass-secret-service (private bus)
-                          └─ ~/.password-store/secret-service/<app>
+                    └─ pass-secret-broker provider (private bus)
+                          └─ ~/.password-store/secret-service/<app>/
+                                ├─ metadata.json
+                                ├─ .gpg-id
+                                └─ <collection>/<item>.gpg
 ```
 
-- `pass-secret-broker` は session bus の `org.freedesktop.secrets` を所有する。
-- 既存の `pass-secret-service.service` は session bus の name owner から外し、
-  app ごとの private bus で provider としてだけ動かす。
-- app の session bus は既存の `xdg-dbus-proxy` のまま。broker は secrets だけを
-  差し替える。
-- provider は app ごとに分離し、store も分ける。broker が item を
-  attribute で filter する方式は初期実装では取らない。
+- broker は session bus の `org.freedesktop.secrets` を所有し、呼び出し元を
+  app に解決して、app 専用 provider の private bus に raw message を転送する。
+- provider は app ごとに 1 プロセス。private `dbus-daemon` 上でだけ
+  `org.freedesktop.secrets` を所有する。
+- provider は broker だけを client とする。app の D-Bus 接続が直接
+  provider に届くことはない。
+- store は app ごとに分ける。provider 間でファイルを共有しない。
 
 ## 4. 呼び出し元の特定
 
@@ -65,17 +68,17 @@ $XDG_RUNTIME_DIR/pass-secret-broker/registry/<pid>
 
 - `<pid>` は `xdg-dbus-proxy` の PID。
 - `<starttime>` は `/proc/<pid>/stat` の starttime。
-  PID 再利用で別プロセスに app ID が紐づくのを防ぐ。
 - registry dir は sandbox の `$XDG_RUNTIME_DIR` には bind しない。
-  sandbox からは見えない。
-- proxy 終了時の削除は best-effort。broker は `kill -0` と starttime で
-  stale entry を無視する。
+- proxy 終了時の削除は best-effort。broker は starttime で stale entry を
+  無視する。
+- entry の読み込みは `O_NOFOLLOW`、regular file、owner、サイズ上限、
+  2 field 完全一致を要求する。malformed / symlink は deny する。
 
 ### 4.2 broker の照合
 
 broker は D-Bus の sender unique name から
 `org.freedesktop.DBus.GetConnectionUnixProcessID(sender)` を呼び、
-返った PID で registry を参照する。sender は app の `xdg-dbus-proxy` 接続を指す。
+返った PID で registry を参照する。
 
 - registry に無い PID → `org.freedesktop.DBus.Error.AccessDenied`
 - starttime 不一致 → `AccessDenied`
@@ -84,104 +87,273 @@ broker は D-Bus の sender unique name から
 ### 4.3 制約
 
 - unsandboxed の app は registry を持たない。config の `[[direct]]`
-  exe allowlist にあるものだけ app ID に map する。Thunar / GVfs は
-  これを使う。allowlist に無いもの (Chromium 等) は拒否する。
+  exe allowlist にあるものだけ app ID に map する。
+- registry がある場合は registry を優先する。registry が malformed な
+  場合は `[[direct]]` に fallback しない。
 - exe allow は registry より弱い (同一 UID が同じ exe を exec できる)。
-  sandbox 内の app は必ず registry 付き proxy 経由なので、exe 偽装の
-  影響は受けない。同一 UID の unsandboxed プロセスは threat model 外とする。
+  同一 UID の unsandboxed プロセスは threat model 外とする。
 
 ## 5. broker の D-Bus 動作
 
 - session bus で `org.freedesktop.secrets` を request する。
+  `ALLOW_REPLACEMENT` と `REPLACE_EXISTING` は無効、`DO_NOT_QUEUE` を使う。
+- 既存 owner がいる場合は起動に失敗する。
 - `org.freedesktop.secrets` 宛ての method call を `MessageStream` で受ける。
-- header の sender / object path / interface / member / signature / body を
-  保ったまま、対象 provider の private bus に転送する。
-- provider の method return / error を、元の caller の serial に対する
-  reply として返す。
-- provider が返す signal (PropertiesChanged 等) は、その provider に
-  map された app の接続に転送する。初期実装では必要な signal だけを
-  通し、それ以外は破棄する。
-- `org.freedesktop.DBus.Peer` / `Introspectable` も provider に転送する。
-  broker 自身の introspection は最小限にする。
-- Prompt / Session の object path は provider のものをそのまま使う。
-  broker は path を書き換えない。
+- path / interface / member / signature / body / FD を保ったまま、sender を
+  app に解決して provider の private bus に転送する。
+- provider の method return / error を、元の caller の serial への reply と
+  して返す。
+- provider の signal は、その app に解決された caller の unique name にだけ
+  unicast する。broadcast しない。
+- `org.freedesktop.DBus.Peer` / `Introspectable` / `Properties` も provider に
+  転送する。
 - 未知の caller / provider 起動失敗 / 転送失敗はすべて D-Bus error として
   caller に返す。共有 store への fallback はせず、fail-closed とする。
+- pending reply は app ごとに上限を持ち、timeout で `NoReply` を返す。
+- 転送は body を deserialize しない。serial は zbus の内部 serial と衝突
+  しないよう高位から採番し、endianness は元 message に合わせる。
 
-### 5.1 zbus での raw forwarding (実装済み)
+### 5.1 provider の起動
 
-Rust の `zbus` 6.5 は `MessageStream` で raw `Message` を読み、
-`Message::body().data()` から body の bytes と FD を取り出せる。
-`MessageBuilder::build_raw_body` にその bytes と signature を渡すことで、
-body を deserialize せずに別 bus へ転送できる。実装では次を確認した。
-
-1. session bus で `org.freedesktop.secrets` を所有する。
-2. 受けた method call の body bytes / signature / FD を、そのまま
-   private bus の `org.freedesktop.secrets` に送る。
-3. provider の method return / error を、元の caller の serial への reply として返す。
-4. dict (`a{ss}`, `a{sv}`), object path 配列, byte 配列を往復する。
-
-実装上の注意:
-
-- provider bus への送信は broker が serial を明示する。zbus 自身も
-  Hello / AddMatch で同じ connection の serial を使うため、broker は
-  `0x8000_0000` 以降の serial を使い、衝突を実質的に避ける (ADR-012)。
-- FD は `Fd::try_to_owned` で複製してから `build_raw_body` に渡す。
-- body を deserialize しないため、未知の signature も透過する。
-- C/GDBus への fallback は不要だった。Go には戻さない (ADR-003)。
+- socket が無ければ config の `provider.start_command` (既定:
+  `systemctl --user start pass-secret-provider@<app>.service`) を実行する。
+- socket と `org.freedesktop.secrets` の name owner が現れるまで待つ。
+- provider が途中で停止したら、次の call で再接続・再起動を 1 回試みる。
+- 失敗時に旧共有 store や別 app の provider に fallback しない。
 
 ## 6. provider
 
-### 6.1 構成
+### 6.1 プロセス
 
-app ごとに `pass-secret-service` を 1 つ起動する。
-
-- private bus: `$XDG_RUNTIME_DIR/pass-secret-broker/<app>.bus`
-- store: `~/.password-store/secret-service/<app>`
-- provider の `org.freedesktop.secrets` は private bus 上だけ。
-  session bus には出さない。
-
-systemd-user template は次の形で実装した (`contrib/systemd/`)。
+`pass-secret-broker provider --app <app-id> --store <path>` を
+`provider-run` から起動する。
 
 ```
 pass-secret-provider@.service
-  ExecStart: /usr/bin/pass-secret-broker provider-run --app %i -- \
-             /usr/bin/pass-secret-service --notify-on-access \
-             -d %h/.password-store/secret-service/%i
+  ExecStart=/usr/bin/pass-secret-broker provider-run --app %i -- \
+            /usr/bin/pass-secret-broker provider --app %i \
+            --store %h/.password-store/secret-service/%i
 ```
 
-`provider-run` が `$XDG_RUNTIME_DIR/pass-secret-broker/%i.bus` に
-`dbus-daemon` を起動し、`DBUS_SESSION_BUS_ADDRESS` を設定して
-`pass-secret-service` を supervise する。SIGTERM / SIGINT や
-provider の終了時には daemon と socket を片付ける。
+- `provider-run` が private `dbus-daemon` を `%t/pass-secret-broker/%i.bus`
+  に起動し、`DBUS_SESSION_BUS_ADDRESS` を設定して provider を supervise する。
+- provider は private bus の `org.freedesktop.secrets` を所有する。
+- provider は store root を `--store` で受け取る。既定値は
+  `~/.password-store/secret-service/<app-id>`。
+- store root は起動時に存在し、0700、実 directory、現在の UID 所有であること
+  を確認する。symlink は拒否する。
+- provider は `apps.toml` を読まない。store と app の対応は systemd unit と
+  broker の設定で決める。
 
-broker は socket が無ければ config の `provider.start_command`
-(既定: `systemctl --user start pass-secret-provider@<app>.service`) を実行し、
-socket と `org.freedesktop.secrets` の name owner が現れるまで待つ。
-起動コマンドが 2 秒以内に終了しない場合は supervise 型とみなす
-(テストや開発では `provider-run --die-with-parent` を使う)。
-provider が途中で停止した場合は、次の call で再接続・再起動を 1 回試みる。
+### 6.2 store のレイアウト
 
-unit は `CapabilityBoundingSet=` で capability を落とし、
-`RestrictAddressFamilies=AF_UNIX` で network socket を禁止する。
-provider の home は read-only で、書き込めるのは自 app の store だけである。
-`RuntimeDirectoryPreserve=yes` により、provider の停止や broker の再起動で
-共有 runtime dir (registry と他 app の socket) を消さない。provider は
-broker に `BindsTo` し、broker 停止時に残らないようにする。
+```
+~/.password-store/secret-service/<app>/
+  .gpg-id                     # GPG recipient (1 行 1 件)
+  metadata.json               # 0600。label / attributes / alias / timestamp
+  Default/
+    <item-id>.gpg             # 0600。GPG 暗号化された secret
+  <collection-id>/
+    <item-id>.gpg
+```
 
-### 6.2 store
+- collection は store root の直下に置く。`secret-service` をさらに挟まない。
+- 既存の共有 store `~/.password-store/secret-service/Default` とは別の
+  ディレクトリである。自動移行しない。
+- collection ID はファイル名になる。label とは別に生成する。
+- item ID もファイル名になる。label から生成しない。
+- item の attributes / label は metadata.json に平文で置く。secret 本体だけを
+  GPG で暗号化する。metadata は 0600 で保護する。
+- metadata は collection ごとの `attributes.redb` ではなく、store 全体の
+  1 つの JSON にする。初期実装では atomic な全置換で十分であり、
+  redb の依存とスキーマ移行を避けられる。
 
-- `~/.password-store/secret-service/<app>/` を pass store として使う。
-- 各 app store に `.gpg-id` を置く (root の `.gpg-id` をコピー)。
-- 既存の `~/.password-store/secret-service/Default` は移行が終わるまで
-  残す。broker からは見えない。
-- provider は `-d` で app store を指定する。
-- pass-secret-service が store 内に `Default/` と `attributes.redb` を
-  作る。app 間でファイルは共有されない。
+### 6.3 collection / item ID
+
+- collection ID: `Default` または `c_<base32 24 文字>`。
+- item ID: `i_<base32 24 文字>`。
+- ID の文字集合は `[A-Za-z0-9_-]`、長さ 1〜64。
+- `Default` は初期 collection の固定 ID。label は `Default`、alias は
+  `default`。
+- 新しい collection の label は表示名としてのみ保存し、ID には使わない。
+- ID の生成に乱数を使い、既存 ID と衝突したら再生成する。
+- 空文字、`.`、`..`、`/`、NUL、制御文字を含む ID は生成も受理もしない。
+
+### 6.4 metadata.json
+
+```json
+{
+  "version": 1,
+  "aliases": { "default": "Default" },
+  "collections": {
+    "Default": {
+      "label": "Default",
+      "created": 1760000000,
+      "modified": 1760000000,
+      "items": {
+        "i_ab12...": {
+          "label": "Joplin Server",
+          "attributes": { "application": "joplin", "account": "..." },
+          "created": 1760000000,
+          "modified": 1760000000
+        }
+      }
+    }
+  }
+}
+```
+
+- `created` / `modified` は UNIX epoch 秒。
+- alias は `[a-z0-9_]{1,32}`。`SetAlias` の入力はこの形に正規化し、
+  空になった alias は削除として扱う。
+- metadata の読み込みは regular file、owner、サイズ上限 (4 MiB) を確認し、
+  `O_NOFOLLOW` で開く。
+- 書き込みは store root 内の temp file (0600) に書いて fsync し、rename する。
+  rename 後に directory を fsync する。
+- metadata が無い空の store は、`Default` collection を作って初期化する。
+- metadata が壊れている、または store に `.gpg` があるのに metadata が無い
+  場合は、provider は起動を中止する。壊れた状態で空の store を上書きしない。
+- 未知の collection ディレクトリや不正な item ファイルは起動時に log して
+  skip する。panic しない。
+- metadata に entry があるが `.gpg` が無い item は `GetSecret` で
+  `NoSuchObject` を返す。起動時に勝手に metadata を削らない。
+
+### 6.5 パスの解決
+
+D-Bus から来た文字列を `Path::join` に渡さない。すべてのファイル操作は
+store root の directory fd を起点にした `openat` 系で行う。
+
+- root: `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`。
+- collection: `openat(root, id, O_DIRECTORY | O_NOFOLLOW)`。作成は
+  `mkdirat(root, id, 0700)`。
+- item: `openat(collection_fd, "<id>.gpg", O_RDONLY | O_NOFOLLOW)`。
+  書き込みは同じ directory に temp file を作り、`renameat` する。
+- `.gpg-id`: `openat(root, ".gpg-id", O_RDONLY | O_NOFOLLOW)`。
+- metadata: `openat(root, "metadata.json", O_RDONLY | O_NOFOLLOW)`。
+- `..` / absolute / symlink はすべて拒否する。`canonicalize` の結果だけに
+  頼らず、fd ベースで検証する。
+- item の一時ファイルは `.tmp-<random>` とし、0600 で作成する。起動時に
+  自分が作った prefix の古い temp file だけを削除する。
+
+### 6.6 D-Bus API
+
+実装する interface:
+
+- `org.freedesktop.Secret.Service`
+  - `OpenSession(algorithm, input) -> (output, session)`
+  - `CreateCollection(properties, alias) -> (collection, prompt)`
+  - `SearchItems(attributes) -> (unlocked, locked)`
+  - `Unlock(objects) -> (unlocked, prompt)`
+  - `Lock(objects) -> (locked, prompt)`
+  - `GetSecrets(items, session) -> map<item, Secret>`
+  - `ReadAlias(alias) -> collection`
+  - `SetAlias(alias, collection)`
+  - `ChangeLock(collection) -> prompt`
+- `org.freedesktop.Secret.Collection`
+  - `CreateItem(properties, secret, replace) -> (item, prompt)`
+  - `SearchItems(attributes) -> items`
+  - `Delete() -> prompt`
+  - properties: `Label`, `Locked`, `Created`, `Modified`, `Items`
+- `org.freedesktop.Secret.Item`
+  - `GetSecret(session) -> Secret`
+  - `SetSecret(secret)`
+  - `Delete() -> prompt`
+  - properties: `Label`, `Attributes`, `Locked`, `Created`, `Modified`
+- `org.freedesktop.Secret.Session`
+  - `Close()`
+- `org.freedesktop.DBus.Properties` / `Introspectable` は zbus の object server
+  に任せる。
+
+方針:
+
+- Prompt は作らない。prompt が不要な操作は `/` を返す。
+- Lock / Unlock は no-op。`Locked` は常に `false`。`Lock` は空配列と `/`、
+  `Unlock` は渡された object と `/` を返す。
+- `SearchItems` の attributes が空の場合は全 item を返す。
+- `GetSecrets` は存在する item だけを map に含める。session が不正なら
+  `NoSession`。
+- `CreateItem` の `replace=true` は attributes が一致する最初の item を
+  更新する。見つからなければ新規作成する。
+- `CreateCollection` で alias が既存 collection を指す場合は、その
+  collection を返す。label だけを更新する。
+- `SetAlias` は alias を削除または既存 collection に向ける。存在しない
+  collection は `NoSuchObject`。
+- collection / item の Delete は同期的に実行し、`/` を返す。
+- すべての入力で長さ・文字種・件数を検証し、失敗は D-Bus error にする。
+  handler 内の `unwrap` は panic につながるため禁止する。
+
+### 6.7 Session と secret transfer
+
+- `plain` と `dh-ietf1024-sha256-aes128-cbc-pkcs7` を実装する。
+- session は broker 接続の unique name に紐づける。すべての Get/Set で
+  sender が session 作成者かを復号・暗号化より前に確認する。
+- session path は 128 bit 乱数から生成する。
+- DH:
+  - client public key は 128 bytes の `ay` のみ受理する。
+  - 値が 1 または p-1 の場合は拒否する。
+  - server の private exponent は 1024 bit 乱数。
+  - shared secret は固定長に pad し、HKDF-SHA256 で 16 bytes の AES key を
+    導出する。
+  - `Secret.parameters` は 16 bytes の IV のみ受理する。長さが違えば
+    `InvalidArgs`。
+  - CBC + PKCS7。認証 tag は Secret Service の仕様に合わせて持たない。
+- session 作成者の D-Bus 接続が消えたら `NameOwnerChanged` で session object
+  を削除する。
+- session path は provider 内で一意。同じ provider に複数の app プロセスが
+  接続しても、store は同じ app のものなので分離対象外とする。
+
+### 6.8 GPG
+
+- secret の暗号化・復号は `gpg` を argv で起動する。shell は使わない。
+- 暗号化:
+  - `.gpg-id` の各行を recipient とする。空行は無視する。
+  - `gpg --encrypt --recipient=<id> ...` の stdout を temp file に書く。
+  - `.gpg-id` が無い、または recipient が 0 件なら `PassNotInitialized`。
+  - recipient は 1 行 1 件、最大 64 KiB、制御文字を拒否する。
+- 復号:
+  - `gpg --decrypt` の stdin に `.gpg` の内容を渡す。
+  - pinentry / gpg-agent はユーザーの既存設定を使う。
+- `gpg` の stderr は最大 8 KiB を error に含める。secret の平文は log に
+  出さない。
+- 平文 buffer は `zeroize` する。
+- `gpg` には timeout (既定 180 秒) を設け、timeout 時は child を kill する。
+- 暗号化の成功後にだけ rename する。失敗時に既存 item を壊さない。
+- GPG の homedir は環境 (`GNUPGHOME` または `~/.gnupg`) に従う。
+  `PASSWORD_STORE_GPG_OPTS` は読まない。
+
+### 6.9 書き込みと削除
+
+- 新規 item:
+  1. item ID を生成する。
+  2. 暗号化結果を collection directory の temp file に書く (0600)。
+  3. fsync して `renameat` で `<item-id>.gpg` にする。
+  4. metadata を atomic に更新する。
+- 更新:
+  1. temp file に書く。
+  2. rename で既存 file を置き換える。
+  3. metadata を更新する。
+- 削除:
+  1. metadata から item を消す。
+  2. `.gpg` を `unlinkat` する。
+  3. metadata を commit する。
+  - 途中で crash した場合、metadata に無い `.gpg` は orphan として残る。
+    起動時は orphan を削除せず log する (データ消失を避ける)。
+- collection 削除は、metadata から消したあと directory を削除する。
+  再帰削除は fd ベースで、symlink を辿らない。
+- 既存 file の mode は変更しない。新規 file は 0600、directory は 0700。
+
+### 6.10 起動・停止
+
+- private bus の name を取得する前に store を検証する。store が不正なら
+  name を取得せず終了する。
+- metadata の load に失敗したら終了する (fail-closed)。
+- invalid entry は skip して log する。panic しない。
+- SIGTERM / SIGINT で gpg child を kill し、private bus と socket を片付ける。
+- broker が停止したら `BindsTo` で provider も停止する。
 
 ## 7. policy / config
 
-broker は app ID の allowlist を持つ。実際の config:
+broker は app ID の allowlist を持つ。
 
 ```toml
 # ~/.config/pass-secret-broker/apps.toml
@@ -189,19 +361,13 @@ broker は app ID の allowlist を持つ。実際の config:
 
 [apps.geary]
 
-# sandbox 外の desktop app は exe で明示 map する
 [apps.thunar]
 
 [[direct]]
 exe = "/usr/bin/thunar"
 app = "thunar"
 
-[[direct]]
-exe = "/usr/lib/gvfsd"
-app = "thunar"
-
 [provider]
-# 省略時: ["systemctl", "--user", "start", "pass-secret-provider@{app}.service"]
 start_command = ["systemctl", "--user", "start", "pass-secret-provider@{app}.service"]
 ready_timeout_ms = 10000
 
@@ -211,94 +377,50 @@ reply_timeout_ms = 120000
 max_concurrent_calls = 128
 ```
 
-`store` は broker からは参照しない (provider unit が所有する) ため省略できる。
-config は `deny_unknown_fields` で typo を拒否する。
-`[[direct]]` の `exe` は絶対 path で、読み込み時に可能なら canonicalize する。
-
 - config に無い app ID は deny。
-- registry 付きの sender は registry を優先し、registry が無い場合だけ
-  `[[direct]]` の exe で判定する。
-- config は dotfiles 側で管理する想定 (`~/.config` 配下)。
-- root 所有にするかは運用で決める。同一 UID の unsandboxed からは
-  config を守れない。threat model 外とする。
+- `store` は broker からは参照しない。provider の unit が store を決める。
+- app ID は `[A-Za-z0-9._-]`、先頭は英数字、64 bytes 以下、`..` 禁止。
+- config は `deny_unknown_fields` で typo を拒否する。
+- `[[direct]]` の `exe` は絶対 path。読み込み時に canonicalize する。
+- provider の GPG timeout / サイズ上限は provider の定数と CLI で管理し、
+  broker の config には置かない。
 
-## 8. 既存 secret の取り出しと移行
-
-既存の共有 store は `~/.password-store/secret-service/Default/` に
-アプリ別の pass entry として入っている。ファイル名で app を判別できる
-(値は含めない)。
-
-| app | filename prefix |
-|---|---|
-| Joplin | `net_cozic_joplin_desktop_*` |
-| Geary | `geary_imap_password_*` |
-| aria | `com_poppingmoon_aria_fluttersecurestorage_*` |
-| Chromium | `chromium_safe_storage_*` |
-| Thunar / GVfs | `<smb-user>_<host>_*` (ローカル名は省略) |
-| agy / Antigravity | `password_for_antigravity_on_gemini_*` |
-
-取り出す方法は次のとおりである。
-
-```sh
-pass ls secret-service/Default
-pass show secret-service/Default/<entry>
-```
-
-GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入力する。
-自動移行ツールは初期実装では作らない。移行確認後に旧 entry を削除する。削除は手動で行い、broker は旧 store を変更しない。
-
-## 9. 対象アプリと初期ロールアウト
-
-### 9.1 初期
-
-- `joplin`: wrapper が `xdg-dbus-proxy` PID を registry に書く。
-  provider/store は `joplin`。Joplin の keytar が Secret Service を使う。
-- `geary`: 同様。IMAP password を `geary` store へ。
-
-### 9.2 次
-
-- `thunar` / `gvfsd`: unsandboxed の SMB credential。`[[direct]]` exe rule で
-  `thunar` store に map する。SMB mount は移行後に再入力が必要である。
-- `aria` (`com.poppingmoon.aria`)
-- `discord`
-- `agy` / Antigravity (実際の起動経路を確認してから)
-- その他 `--talk=org.freedesktop.secrets` を持つ wrapper
-
-### 9.3 deny
-
-- Chromium など unsandboxed の app は初期状態で deny。
-  wrapper を作るか、明示的な exe allow rule を追加するまで secrets は使えない。
-- CLI の Copilot CLI などは Secret Service 経由か確認して別途扱う。
-
-## 10. セキュリティモデル
+## 8. セキュリティモデル
 
 ### 守る
 
 - sandbox 内の app は、自分に map された provider の store しか見られない。
-- 他の app の item path を推測して `GetSecret` しても、broker が
-  sender→app を照合して別 provider にしか転送しない。
-- registry は sandbox から見えないので、app が別 app ID を偽装できない。
-- provider 起動失敗時は deny。共有 store に fallback しない。
+- app A が app B の item path を推測して `GetSecret` しても、broker は
+  A の provider にしか転送しない。B の store には到達しない。
+- provider の `CreateCollection` / `CreateItem` の label はパスに使わない。
+  絶対 path、`..`、symlink、NUL を含む入力は拒否する。
+- registry は sandbox から見えない。app が別 app ID を偽装できない。
+- provider 起動失敗・停止時は deny。共有 store に fallback しない。
+- broker は name を他 connection に譲らず、既存 owner から奪わない。
+- session の sender 確認を復号より前に置く。他人の session path で
+  pinentry や通知を誘発しない。
+- metadata が壊れた場合は fail-closed。壊れた store を空で上書きしない。
 
 ### 守らない
 
-- 同一 UID の unsandboxed プロセス。
-- root / kernel / gpg-agent の侵害。
-- pass store の GPG 鍵そのもの。
+- 同一 UID の unsandboxed プロセス。pass store / registry / config を
+  読める時点で別の脅威として扱う。
+- root / kernel / gpg-agent の侵害、GPG 鍵そのもの。
 - provider のメモリ上の secret。
 - app が自分の store 内で行うこと (同じ app の複数プロセスは同居)。
+- Secret Service の Prompt / Lock の対話 UI。
+- metadata (label / attributes) の秘匿。secret 本体だけを暗号化する。
 
 ### 監査
 
-- `pass-secret-service --notify-on-access` を provider でも有効にする。
-- `pass-secret-service last-accessor` で item の最終 accessor を確認できる。
 - broker の log に app ID / caller PID / method を出す (secret は出さない)。
-- broker は name を他 connection に譲らず (`ALLOW_REPLACEMENT` なし)、
-  既存 owner から奪わない (`REPLACE_EXISTING` なし、`DO_NOT_QUEUE`)。
-- provider の signal は、その app に解決された caller の unique name にだけ
-  unicast する。broadcast しない (ADR-014)。
+- provider の log に collection ID / item ID / operation を出す
+  (label / secret / attributes の値は出さない)。
+- provider は `last-accessor` を実装しない。broker の接続が 1 つなので
+  provider から元の app プロセスは特定できない。必要なら broker 側で
+  method と app ID を記録する。
 
-## 11. 失敗時の挙動
+## 9. 失敗時の挙動
 
 | 状況 | 挙動 |
 |---|---|
@@ -307,65 +429,76 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 | app が config に無い | `AccessDenied` |
 | provider が未起動 | 起動を試みる。失敗したら D-Bus error |
 | provider が途中で停止する | 次の call で再起動。失敗したら error |
-| broker が停止する | 全 app の secrets が error。共有 store へ fallback しない |
+| store が無い / symlink / 所有者違い | provider 起動失敗。broker は `ServiceUnknown` |
+| metadata が壊れている | provider 起動失敗。空 store で上書きしない |
+| 不正な label / ID / IV / pubkey | `InvalidArgs`。ファイルを作らない |
+| GPG が失敗 / timeout | D-Bus error。既存 item を変更しない |
+| broker が停止する | provider も `BindsTo` で停止。fallback しない |
 | broker 再起動 | registry は残る。provider は再起動 |
 
-## 12. 配布
+## 10. 既存 secret の移行
 
-- 新 repo: `pass-secret-broker` (this repo)。
-- `[nekono]` package: `pass-secret-broker`。binary は `/usr/bin/pass-secret-broker`。
-- systemd-user unit は `ansible-nekonodesk` 側で
-  `/etc/systemd/user/` に配備する。
-  - `pass-secret-broker.service`
-  - `pass-secret-provider@.service`
-- dotfiles 側:
-  - `bin/{joplin,geary,aria,discord}` に registry 登録を追加
-  - `~/.config/pass-secret-broker/apps.toml`
-- 既存 `pass-secret-service.service` は session bus の owner から外す。
-  provider として private bus で起動する形に置き換える。
-- 移行期間中は旧 `pass-secret-service` に戻せるよう、unit と store を
-  残す。rollback 手順を README に書く。
+既存の共有 store は `~/.password-store/secret-service/Default/` にある。
+移行は自動化しない。
 
-## 13. テスト計画
+```sh
+pass ls secret-service/Default
+pass show secret-service/Default/<entry>
+```
 
-### unit (実装済み)
+GPG 復号は YubiKey で承認する。各 app の新 store
+`~/.password-store/secret-service/<app>/Default/` に再入力する。
+再入力はアプリの UI から行う。pass のファイルを直接コピーしない。
 
-- registry の parse / stale / PID 再利用 / symlink / 過大 entry / 0600
-- app ID の validation (path traversal 拒否)
-- direct exe rule の完全一致
-- raw message の body / signature / FD の再構築
-- D-Bus error の mapping
+旧 `pass-secret-service.service` の store
+(`~/.password-store/secret-service/<app>/secret-service/Default/`) が
+残っている場合は、必要な entry を `pass show` で取り出して再入力する。
+移行確認後に旧 entry を手動で削除する。broker / provider は旧 store を
+変更しない。
 
-### integration (実装済み / fake provider)
+rollback は旧 `pass-secret-service.service` を session bus の owner に
+戻し、`pass-secret-broker.service` と provider を停止する。旧 store は
+移行確認が終わるまで残す。
 
-実運用の `pass-secret-service` はテストの依存にしていない。同じ D-Bus API を
-話す fake provider で、broker の転送と分離を検証する。
+## 11. テスト計画
 
-- 2 app で、A の `SearchItems` が A の item だけを返す
-- B の item path に対する `GetSecret` が A の provider で `UnknownObject` になる
-- dict / object path / byte array / variant の往復
-- signal が同じ app の caller にだけ届く
-- broker / provider 再起動後の再試行
+### unit
+
+- ID 生成 / validation / collision
+- 絶対 path、`..`、symlink、NUL、長すぎる ID の拒否
+- metadata の round-trip / atomic write / corrupt / missing / orphan
+- `Default` collection の初期化
+- session の plain / DH、IV 長、pubkey 長、sender 不一致
+- GPG recipient validation / timeout / 平文 zeroize
+- file mode 0600 / dir 0700
+- startup で invalid entry を skip して panic しない
+
+### integration
+
+- broker 経由の 2 app で、A の `SearchItems` が A の item だけを返す
+- B の item path に対する `GetSecret` が A から拒否される
+- `CreateCollection` の label に `../`、absolute、invalid 文字を入れて
+  store 外にファイルができない
+- store A から store B の path に書けない
+- invalid collection dir / invalid metadata で再起動が panic しない
+- session の sender が違う `GetSecret` で復号が走らない
+- IV 長不正で panic せず `InvalidArgs`
+- provider / broker 再起動後の再試行
 - `provider-run` の SIGTERM 後 socket cleanup
-- broker の name 二重所有が失敗する
 
-### negative (実装済み)
+### regression (external review から移植)
 
-- registry 無しの client が deny される
-- 古い registry entry / symlink entry が無視・拒否される
-- config に無い app が deny される
-- provider が停止している時に共有 store へ fallback しない
+`.tmp/audit/20261128-pass-secret-service/tests/` の 7 件を、internal
+provider の API に合わせて移植する。外部 provider の commit
+`fcc40ad` で fail したケースを、internal provider では pass させる。
 
-## 14. 未解決事項
+## 12. 未解決事項
 
-- zbus 6.5 で任意 body の `Message` を再構築する正確な API (spike で確定)
-- Prompt / Session / signal forwarding の最小集合
-- private dbus-daemon の起動・停止と systemd unit の形
-- `pass-secret-service -d` が要求する store の初期化 (`.gpg-id` の置き方)
-- app ごとの store を `~/.password-store/secret-service/<app>` にするか、
-  `~/.local/share/pass-secret-broker/<app>` にするか
-- Thunar / GVfs の実際の caller (`thunar` / `gvfsd`) と exe path
-- Chromium / agy など unsandboxed app の扱い
-- `[[direct]]` exe allow の threat model (同一 UID の exec 偽装)
-- 旧共有 store の entry 削除のタイミングと手順
-- `[nekono]` package の source pin と Cargo.lock の扱い
+- metadata を暗号化するか。初期実装では平文 + 0600。
+- collection ごとの `.gpg-id` を許すか。初期実装は store root の 1 つ。
+- GPG の追加オプションを config で許すか。初期実装はなし。
+- Prompt / Lock の対話 UI を将来入れるか。
+- item の最大サイズ / 最大件数。初期値は 1 MiB / collection 4096 件。
+- 旧 store の自動 import は作らない。
+- `last-accessor` / 通知を broker 側で実装するか。
+- Windows / macOS のサポート。初期実装は Linux のみ。
