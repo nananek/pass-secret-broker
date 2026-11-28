@@ -153,10 +153,7 @@
   `Message::body().data()` の bytes と signature、FD を
   `MessageBuilder::build_raw_body` に渡して再構築する。
   provider bus へ送る method call の serial は `0x8000_0000` から採番する。
-- Reason: Secret Service の signature を broker が解釈すると、未知の拡張や
-  将来の signature で互換性が壊れる。zbus は同じ connection で Hello /
-  AddMatch に serial を使うため、小さい serial を手動で使うと reply の
-  serial が衝突しうる。
+- Reason: Secret Service の signature を broker が解釈すると、未知の拡張や将来の signature で互換性が壊れる。zbus は同じ connection で Hello / AddMatch に serial を使うため、小さい serial を手動で使うと reply の serial が衝突しうる。
 - Verification: unit test で `a{ss}`, `ao`, `ay`, variant、NO_REPLY_EXPECTED の
   往復を確認した。
 
@@ -166,10 +163,7 @@
 - Decision: `org.freedesktop.secrets` の request では
   `ALLOW_REPLACEMENT` と `REPLACE_EXISTING` を明示的に無効にし、
   `DO_NOT_QUEUE` を使う。既に owner がいる場合は起動に失敗する。
-- Reason: zbus の `RequestNameFlags::default()` は
-  `ALLOW_REPLACEMENT | REPLACE_EXISTING | DO_NOT_QUEUE` であり、既定のまま
-  使うと 2 つ目の broker が 1 つ目を置き換えてしまう。name を失った broker が
-  動き続けると、どの provider にも転送されない状態を正常に見せてしまう。
+- Reason: zbus の `RequestNameFlags::default()` は `ALLOW_REPLACEMENT | REPLACE_EXISTING | DO_NOT_QUEUE` であり、既定のまま使うと 2 つ目の broker が 1 つ目を置き換えてしまう。name を失った broker が動き続けると、どの provider にも転送されない状態を正常に見せてしまう。
 - Test: `second_broker_on_the_same_bus_fails`。
 
 ## ADR-014: provider signal は app の caller にだけ unicast する
@@ -197,4 +191,18 @@
   runtime dir 外の socket に接続させられる。symlink を辿ると sandbox から
   見える場所を registry として読ませられる。
 - Threat model: 同一 UID の unsandboxed プロセスは registry を書ける。
-  これは ADR-006 の limitation と同じく対象外。
+  これは ADR-006 の limitation と同じく対象外とする。
+
+## ADR-016: systemd-user unit では namespace 生成系 directive を使わない
+
+- Status: accepted
+- Decision: `pass-secret-broker.service` / `pass-secret-provider@.service` は
+  `ProtectKernelTunables=` / `ProtectKernelModules=` / `ProtectKernelLogs=` /
+  `ProtectControlGroups=` / `ProtectClock=` / `ProtectHostname=` を使わない。
+- Reason: 非特権の `systemd --user` unit では、これらが暗黙の user namespace を
+  作り、PAM / setuid の子プロセスが動かなくなる。ansible-nekonodesk の
+  既存規約に合わせる。`RestrictNamespaces=` など uid_map に影響しない
+  directive は使ってよい。
+- Consequence: provider は gpg のため `~/.gnupg` と `%t/gnupg` を
+  `ReadWritePaths=` で明示し、`gpg-agent.socket` を `Wants=` / `After=` で
+  要求する。
