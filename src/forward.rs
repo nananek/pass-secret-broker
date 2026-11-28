@@ -11,10 +11,7 @@ use crate::{Error, Result};
 /// Rebuild a method call for the provider bus without deserializing the body.
 /// The original bytes and signature are copied verbatim; only the header
 /// fields that a proxy must own (destination, serial, flags) change.
-pub fn build_forward_call(
-    msg: &Message,
-    serial: NonZeroU32,
-) -> Result<Message> {
+pub fn build_forward_call(msg: &Message, serial: NonZeroU32) -> Result<Message> {
     let header = msg.header();
     let path = header
         .path()
@@ -22,9 +19,7 @@ pub fn build_forward_call(
         .to_owned();
     let member = header
         .member()
-        .ok_or_else(|| {
-            Error::Internal("method call without a member".into())
-        })?
+        .ok_or_else(|| Error::Internal("method call without a member".into()))?
         .to_owned();
 
     let mut builder = Message::method_call(path, member)
@@ -47,14 +42,8 @@ pub fn build_forward_call(
     let fds = clone_fds(&body)?;
     // SAFETY: the body bytes and signature come from the same validated
     // message and are copied together with their file descriptors.
-    unsafe {
-        builder.build_raw_body(
-            body.data().bytes(),
-            body.signature().clone(),
-            fds,
-        )
-    }
-    .map_err(Error::from)
+    unsafe { builder.build_raw_body(body.data().bytes(), body.signature().clone(), fds) }
+        .map_err(Error::from)
 }
 
 /// Rebuild the provider's method return or error as a reply to the original
@@ -67,17 +56,11 @@ pub fn build_reply(original: &Message, reply: &Message) -> Result<Message> {
             let name = reply
                 .header()
                 .error_name()
-                .ok_or_else(|| {
-                    Error::Internal("error reply without an error name".into())
-                })?
+                .ok_or_else(|| Error::Internal("error reply without an error name".into()))?
                 .to_owned();
             Message::error(&header, name)
         }
-        other => {
-            return Err(Error::Internal(format!(
-                "not a reply message: {other:?}"
-            )))
-        }
+        other => return Err(Error::Internal(format!("not a reply message: {other:?}"))),
     };
 
     // The provider chose the endianness of its body; keep the header in
@@ -87,23 +70,14 @@ pub fn build_reply(original: &Message, reply: &Message) -> Result<Message> {
     let body = reply.body();
     let fds = clone_fds(&body)?;
     // SAFETY: see build_forward_call.
-    unsafe {
-        builder.build_raw_body(
-            body.data().bytes(),
-            body.signature().clone(),
-            fds,
-        )
-    }
-    .map_err(Error::from)
+    unsafe { builder.build_raw_body(body.data().bytes(), body.signature().clone(), fds) }
+        .map_err(Error::from)
 }
 
 /// Rebuild a provider signal as a unicast signal to one known caller of the
 /// same app. Signals are never broadcast, because a broadcast would expose
 /// one app's prompt/state events to every connection on the session bus.
-pub fn build_signal_for(
-    msg: &Message,
-    caller: &OwnedUniqueName,
-) -> Result<Message> {
+pub fn build_signal_for(msg: &Message, caller: &OwnedUniqueName) -> Result<Message> {
     let header = msg.header();
     let path = header
         .path()
@@ -111,9 +85,7 @@ pub fn build_signal_for(
         .to_owned();
     let interface = header
         .interface()
-        .ok_or_else(|| {
-            Error::Internal("signal without an interface".into())
-        })?
+        .ok_or_else(|| Error::Internal("signal without an interface".into()))?
         .to_owned();
     let member = header
         .member()
@@ -127,14 +99,8 @@ pub fn build_signal_for(
     let body = msg.body();
     let fds = clone_fds(&body)?;
     // SAFETY: see build_forward_call.
-    unsafe {
-        builder.build_raw_body(
-            body.data().bytes(),
-            body.signature().clone(),
-            fds,
-        )
-    }
-    .map_err(Error::from)
+    unsafe { builder.build_raw_body(body.data().bytes(), body.signature().clone(), fds) }
+        .map_err(Error::from)
 }
 
 fn clone_fds(body: &zbus::message::Body) -> Result<Vec<OwnedFd>> {
@@ -160,11 +126,7 @@ fn clone_fds(body: &zbus::message::Body) -> Result<Vec<OwnedFd>> {
 
 #[cfg(test)]
 mod tests {
-    use zbus::{
-        message::Message,
-        names::UniqueName,
-
-    };
+    use zbus::{message::Message, names::UniqueName};
 
     use super::*;
 
@@ -176,36 +138,29 @@ mod tests {
     fn preserves_complex_body_and_signature() {
         let body = (
             std::collections::HashMap::from([("app", zbus::Variant::from("joplin"))]),
-            vec![zbus::OwnedObjectPath::try_from(
-                "/org/freedesktop/secrets/item/1",
-            )
-            .unwrap()],
+            vec![zbus::OwnedObjectPath::try_from("/org/freedesktop/secrets/item/1").unwrap()],
             vec![1u8, 2, 3],
         );
-        let original = Message::method_call(
-            "/org/freedesktop/secrets",
-            "SearchItems",
-        )
-        .interface("org.freedesktop.Secret.Service")
-        .sender(caller().as_str())
-        .build(&body)
-        .unwrap();
+        let original = Message::method_call("/org/freedesktop/secrets", "SearchItems")
+            .interface("org.freedesktop.Secret.Service")
+            .sender(caller().as_str())
+            .build(&body)
+            .unwrap();
 
-        let forwarded =
-            build_forward_call(&original, NonZeroU32::new(7).unwrap()).unwrap();
+        let forwarded = build_forward_call(&original, NonZeroU32::new(7).unwrap()).unwrap();
         assert_eq!(forwarded.header().primary().serial_num().get(), 7);
         assert_eq!(
             forwarded.header().destination().unwrap().to_string(),
             "org.freedesktop.secrets"
         );
-        assert_eq!(
-            forwarded.body().signature(),
-            original.body().signature()
-        );
+        assert_eq!(forwarded.body().signature(), original.body().signature());
 
         let body = forwarded.body();
-        let decoded: (std::collections::HashMap<String, zbus::Variant<'_>>, Vec<zbus::OwnedObjectPath>, Vec<u8>) =
-            body.deserialize().unwrap();
+        let decoded: (
+            std::collections::HashMap<String, zbus::Variant<'_>>,
+            Vec<zbus::OwnedObjectPath>,
+            Vec<u8>,
+        ) = body.deserialize().unwrap();
         assert_eq!(decoded.0["app"], zbus::Variant::from("joplin"));
         assert_eq!(decoded.2, vec![1, 2, 3]);
     }
@@ -216,8 +171,7 @@ mod tests {
             .with_flags(Flags::NO_REPLY_EXPECTED)
             .build(&())
             .unwrap();
-        let forwarded =
-            build_forward_call(&original, NonZeroU32::new(1).unwrap()).unwrap();
+        let forwarded = build_forward_call(&original, NonZeroU32::new(1).unwrap()).unwrap();
         assert!(forwarded
             .header()
             .primary()
@@ -240,10 +194,7 @@ mod tests {
             reply.header().reply_serial().unwrap(),
             original.header().primary().serial_num()
         );
-        assert_eq!(
-            reply.header().destination().unwrap().to_string(),
-            ":1.42"
-        );
+        assert_eq!(reply.header().destination().unwrap().to_string(), ":1.42");
         let body: (String, u32) = reply.body().deserialize().unwrap();
         assert_eq!(body, ("pong".to_string(), 5));
     }
@@ -278,12 +229,8 @@ mod tests {
             .endian(Endian::Big)
             .build(&("hello", 7u32))
             .unwrap();
-        let forwarded =
-            build_forward_call(&original, NonZeroU32::new(9).unwrap()).unwrap();
-        assert_eq!(
-            forwarded.header().primary().endian_sig(),
-            EndianSig::Big
-        );
+        let forwarded = build_forward_call(&original, NonZeroU32::new(9).unwrap()).unwrap();
+        assert_eq!(forwarded.header().primary().endian_sig(), EndianSig::Big);
         let body: (String, u32) = forwarded.body().deserialize().unwrap();
         assert_eq!(body, ("hello".to_string(), 7));
 
@@ -309,13 +256,7 @@ mod tests {
         .unwrap();
 
         let signal = build_signal_for(&original, &caller()).unwrap();
-        assert_eq!(
-            signal.header().destination().unwrap().to_string(),
-            ":1.42"
-        );
-        assert_eq!(
-            signal.body().signature(),
-            original.body().signature()
-        );
+        assert_eq!(signal.header().destination().unwrap().to_string(), ":1.42");
+        assert_eq!(signal.body().signature(), original.body().signature());
     }
 }

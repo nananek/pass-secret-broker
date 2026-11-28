@@ -25,12 +25,7 @@ use zbus::{
     Connection, MessageStream,
 };
 
-use crate::{
-    config::Config,
-    forward,
-    paths::Paths,
-    Error, Result,
-};
+use crate::{config::Config, forward, paths::Paths, Error, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const CALLER_IDLE: Duration = Duration::from_secs(3600);
@@ -141,8 +136,7 @@ impl Provider {
             .contains(Flags::NO_REPLY_EXPECTED);
 
         let serial = self.next_serial();
-        let call = forward::build_forward_call(msg, serial)
-            .map_err(ForwardError::Build)?;
+        let call = forward::build_forward_call(msg, serial).map_err(ForwardError::Build)?;
 
         if let Some(sender) = msg.header().sender() {
             let mut callers = self.inner.callers.lock().await;
@@ -176,7 +170,10 @@ impl Provider {
             );
         }
 
-        debug!("forwarding call for '{}' as serial {}", self.inner.app, serial);
+        debug!(
+            "forwarding call for '{}' as serial {}",
+            self.inner.app, serial
+        );
         if let Err(e) = self.inner.provider.send(&call).await {
             if !no_reply {
                 self.inner.pending.lock().await.remove(&serial);
@@ -249,8 +246,7 @@ impl Providers {
 
     /// Removes a vanished caller from every provider's signal target set.
     pub async fn forget_caller(&self, caller: &str) {
-        let entries: Vec<Arc<Provider>> =
-            self.entries.lock().await.values().cloned().collect();
+        let entries: Vec<Arc<Provider>> = self.entries.lock().await.values().cloned().collect();
         for provider in entries {
             provider.inner.callers.lock().await.remove(caller);
         }
@@ -356,17 +352,9 @@ async fn connect_ready(socket: &Path) -> Result<Connection> {
     }
 
     let address = format!("unix:path={}", socket.display());
-    let connection = timeout(
-        CONNECT_TIMEOUT,
-        Builder::address(address.as_str()).build(),
-    )
-    .await
-    .map_err(|_| {
-        Error::Provider(format!(
-            "timed out connecting to {}",
-            socket.display()
-        ))
-    })??;
+    let connection = timeout(CONNECT_TIMEOUT, Builder::address(address.as_str()).build())
+        .await
+        .map_err(|_| Error::Provider(format!("timed out connecting to {}", socket.display())))??;
 
     let dbus = DBusProxy::new(&connection).await?;
     let has_owner = timeout(
@@ -424,10 +412,7 @@ async fn reply_loop(connection: Connection, inner: Weak<ProviderInner>) {
         let reply = match forward::build_reply(&pending.original, &msg) {
             Ok(reply) => reply,
             Err(e) => {
-                warn!(
-                    "cannot rebuild reply for app '{}': {e}",
-                    inner.app
-                );
+                warn!("cannot rebuild reply for app '{}': {e}", inner.app);
                 let _ = reply_error(
                     &inner,
                     &pending.original,
@@ -450,23 +435,14 @@ async fn reply_loop(connection: Connection, inner: Weak<ProviderInner>) {
 }
 
 async fn signal_loop(connection: Connection, inner: Weak<ProviderInner>) {
-    let rule = match zbus::MatchRule::builder()
-        .msg_type(Type::Signal)
-        .build()
-    {
+    let rule = match zbus::MatchRule::builder().msg_type(Type::Signal).build() {
         Ok(rule) => rule,
         Err(e) => {
             warn!("cannot build provider signal match rule: {e}");
             return;
         }
     };
-    let mut stream = match MessageStream::for_match_rule(
-        rule,
-        &connection,
-        None,
-    )
-    .await
-    {
+    let mut stream = match MessageStream::for_match_rule(rule, &connection, None).await {
         Ok(stream) => stream,
         Err(e) => {
             warn!("cannot subscribe to provider signals: {e}");
@@ -529,12 +505,7 @@ async fn signal_loop(connection: Connection, inner: Weak<ProviderInner>) {
     }
 }
 
-async fn reply_error(
-    inner: &ProviderInner,
-    original: &Message,
-    name: &str,
-    text: &str,
-) {
+async fn reply_error(inner: &ProviderInner, original: &Message, name: &str, text: &str) {
     let _ = inner
         .broker
         .reply_error(&original.header(), name, &(text,))
@@ -548,9 +519,7 @@ impl ProviderInner {
             let mut pending = self.pending.lock().await;
             let expired_serials: Vec<_> = pending
                 .iter()
-                .filter(|(_, p)| {
-                    now.duration_since(p.created) >= self.reply_timeout
-                })
+                .filter(|(_, p)| now.duration_since(p.created) >= self.reply_timeout)
                 .map(|(serial, _)| *serial)
                 .collect();
             expired_serials

@@ -39,8 +39,7 @@ pub async fn run(config: Config, paths: Paths) -> Result<()> {
     info!("owning org.freedesktop.secrets");
 
     let registry = Registry::new(paths.registry_dir.clone())?;
-    let resolver =
-        CallerResolver::new(&connection, config.clone(), registry).await?;
+    let resolver = CallerResolver::new(&connection, config.clone(), registry).await?;
     let providers = Arc::new(Providers::new(
         config.clone(),
         paths.clone(),
@@ -49,9 +48,7 @@ pub async fn run(config: Config, paths: Paths) -> Result<()> {
 
     spawn_name_owner_cleanup(&connection, providers.clone()).await?;
 
-    let semaphore = Arc::new(Semaphore::new(
-        config.limits.max_concurrent_calls,
-    ));
+    let semaphore = Arc::new(Semaphore::new(config.limits.max_concurrent_calls));
     let mut stream = MessageStream::from(&connection);
     while let Some(item) = stream.next().await {
         let msg = match item {
@@ -71,9 +68,7 @@ pub async fn run(config: Config, paths: Paths) -> Result<()> {
                 let _ = reply(
                     &connection,
                     &msg,
-                    fdo::Error::LimitsExceeded(
-                        "broker is handling too many calls".into(),
-                    ),
+                    fdo::Error::LimitsExceeded("broker is handling too many calls".into()),
                 )
                 .await;
                 continue;
@@ -127,9 +122,7 @@ async fn handle_call(
             let _ = reply(
                 &connection,
                 &msg,
-                fdo::Error::ServiceUnknown(format!(
-                    "secret provider for '{app}' is unavailable"
-                )),
+                fdo::Error::ServiceUnknown(format!("secret provider for '{app}' is unavailable")),
             )
             .await;
             return;
@@ -176,9 +169,7 @@ async fn handle_call(
                     let _ = reply(
                         &connection,
                         &msg,
-                        fdo::Error::Failed(format!(
-                            "secret provider for '{app}' is unavailable"
-                        )),
+                        fdo::Error::Failed(format!("secret provider for '{app}' is unavailable")),
                     )
                     .await;
                 }
@@ -187,11 +178,7 @@ async fn handle_call(
     }
 }
 
-async fn reply(
-    connection: &Connection,
-    call: &Message,
-    error: fdo::Error,
-) -> Result<()> {
+async fn reply(connection: &Connection, call: &Message, error: fdo::Error) -> Result<()> {
     if call
         .header()
         .primary()
@@ -215,8 +202,7 @@ async fn spawn_name_owner_cleanup(
         .interface("org.freedesktop.DBus")
         .member("NameOwnerChanged")
         .build()?;
-    let mut stream =
-        MessageStream::for_match_rule(rule, connection, None).await?;
+    let mut stream = MessageStream::for_match_rule(rule, connection, None).await?;
 
     tokio::spawn(async move {
         while let Some(item) = stream.next().await {
@@ -224,19 +210,12 @@ async fn spawn_name_owner_cleanup(
                 Ok(msg) => msg,
                 Err(_) => break,
             };
-            if msg
-                .header()
-                .sender()
-                .map(|sender| sender.as_str())
-                != Some("org.freedesktop.DBus")
-            {
+            if msg.header().sender().map(|sender| sender.as_str()) != Some("org.freedesktop.DBus") {
                 // Any peer can emit a signal with this interface/member. Only
                 // the bus daemon's NameOwnerChanged may affect broker state.
                 continue;
             }
-            let Ok((name, _old, new)) =
-                msg.body().deserialize::<(String, String, String)>()
-            else {
+            let Ok((name, _old, new)) = msg.body().deserialize::<(String, String, String)>() else {
                 continue;
             };
             if new.is_empty() && name.starts_with(':') {

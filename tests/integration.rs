@@ -47,11 +47,7 @@ fn default_start_command() -> String {
     )
 }
 
-fn build_config(
-    apps: &[&str],
-    extra: &str,
-    start_command: Option<&str>,
-) -> String {
+fn build_config(apps: &[&str], extra: &str, start_command: Option<&str>) -> String {
     let mut config = String::from("[provider]\n");
     config.push_str(&format!(
         "start_command = {}\n",
@@ -138,10 +134,7 @@ impl TestEnv {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             if let Ok(Some(status)) = self.broker.try_wait() {
-                return Err(format!(
-                    "broker exited early with {status}\n{}",
-                    self.log()
-                ));
+                return Err(format!("broker exited early with {status}\n{}", self.log()));
             }
             if self.log().contains("owning org.freedesktop.secrets") {
                 return Ok(());
@@ -178,8 +171,6 @@ impl TestEnv {
         }
         out.to_stdout()
     }
-
-
 }
 
 impl Drop for TestEnv {
@@ -291,9 +282,7 @@ fn temp_runtime() -> (TempDir, PathBuf) {
 #[test]
 fn registered_call_is_forwarded() {
     let env = TestEnv::new(&build_config(&["joplin"], "", None));
-    let out = env.client(&[
-        "--app", "joplin", "--register", "echo", "--text", "hi",
-    ]);
+    let out = env.client(&["--app", "joplin", "--register", "echo", "--text", "hi"]);
     assert_eq!(out.trim(), "OK joplin:hi", "{}", env.log());
 }
 
@@ -348,9 +337,7 @@ fn unknown_caller_is_denied() {
 #[test]
 fn unconfigured_app_is_denied() {
     let env = TestEnv::new(&build_config(&["joplin"], "", None));
-    let out = env.client(&[
-        "--app", "rogue", "--register", "echo", "--text", "nope",
-    ]);
+    let out = env.client(&["--app", "rogue", "--register", "echo", "--text", "nope"]);
     assert!(
         out.contains("AccessDenied"),
         "app outside apps.toml was not denied: {out}"
@@ -413,10 +400,20 @@ fn signals_are_scoped_to_the_app() {
     let env = TestEnv::new(&build_config(&["joplin", "geary"], "", None));
 
     let joplin = env.client(&[
-        "--app", "joplin", "--register", "watch-emit", "--listen-ms", "900",
+        "--app",
+        "joplin",
+        "--register",
+        "watch-emit",
+        "--listen-ms",
+        "900",
     ]);
     let geary = env.client(&[
-        "--app", "geary", "--register", "watch-emit", "--listen-ms", "900",
+        "--app",
+        "geary",
+        "--register",
+        "watch-emit",
+        "--listen-ms",
+        "900",
     ]);
 
     assert!(
@@ -441,7 +438,12 @@ fn signals_are_scoped_to_the_app() {
 fn spoofed_name_owner_changed_cannot_silence_signals() {
     let env = TestEnv::new(&build_config(&["joplin"], "", None));
     let out = env.client(&[
-        "--app", "joplin", "--register", "watch-spoof", "--listen-ms", "900",
+        "--app",
+        "joplin",
+        "--register",
+        "watch-spoof",
+        "--listen-ms",
+        "900",
     ]);
     assert!(
         out.contains("SIGNAL joplin"),
@@ -461,10 +463,7 @@ fn unregistered_watcher_receives_no_signals() {
 
 #[test]
 fn direct_exe_allowlist_maps_unsandboxed_app() {
-    let extra = format!(
-        "[[direct]]\nexe = \"{}\"\napp = \"direct\"\n",
-        client_bin()
-    );
+    let extra = format!("[[direct]]\nexe = \"{}\"\napp = \"direct\"\n", client_bin());
     let env = TestEnv::new(&build_config(&["direct"], &extra, None));
     let out = env.client(&["--app", "direct", "echo", "--text", "hi"]);
     assert_eq!(out.trim(), "OK direct:hi", "{}", env.log());
@@ -472,14 +471,8 @@ fn direct_exe_allowlist_maps_unsandboxed_app() {
 
 #[test]
 fn provider_failure_is_fail_closed() {
-    let env = TestEnv::new(&build_config(
-        &["broken"],
-        "",
-        Some(r#"["/bin/false"]"#),
-    ));
-    let out = env.client(&[
-        "--app", "broken", "--register", "echo", "--text", "nope",
-    ]);
+    let env = TestEnv::new(&build_config(&["broken"], "", Some(r#"["/bin/false"]"#)));
+    let out = env.client(&["--app", "broken", "--register", "echo", "--text", "nope"]);
     assert!(
         out.contains("ERROR") && !out.contains("OK"),
         "provider failure did not fail closed: {out}"
@@ -509,9 +502,7 @@ fn provider_is_restarted_after_its_bus_dies() {
 
     let mut last = String::new();
     for _ in 0..3 {
-        last = env.client(&[
-            "--app", app.as_str(), "--register", "echo", "--text", "two",
-        ]);
+        last = env.client(&["--app", app.as_str(), "--register", "echo", "--text", "two"]);
         if last.trim() == format!("OK {app}:two") {
             return;
         }
@@ -525,9 +516,7 @@ fn no_reply_expected_does_not_break_the_broker() {
     let env = TestEnv::new(&build_config(&["joplin"], "", None));
     let out = env.client(&["--app", "joplin", "--register", "no-reply"]);
     assert_eq!(out.trim(), "SENT");
-    let out = env.client(&[
-        "--app", "joplin", "--register", "echo", "--text", "after",
-    ]);
+    let out = env.client(&["--app", "joplin", "--register", "echo", "--text", "after"]);
     assert_eq!(out.trim(), "OK joplin:after");
 }
 
@@ -551,10 +540,7 @@ fn second_broker_on_the_same_bus_fails() {
         status.is_some(),
         "second broker kept running instead of failing on the name conflict"
     );
-    assert!(
-        !status.unwrap().success(),
-        "second broker reported success"
-    );
+    assert!(!status.unwrap().success(), "second broker reported success");
 }
 
 #[test]
@@ -586,7 +572,10 @@ fn provider_run_removes_socket_on_sigterm() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(socket.exists(), "provider-run did not create its socket");
-    assert!(config.exists(), "provider-run did not create its bus config");
+    assert!(
+        config.exists(),
+        "provider-run did not create its bus config"
+    );
 
     unsafe {
         libc::kill(child.id() as i32, libc::SIGTERM);

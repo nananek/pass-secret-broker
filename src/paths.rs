@@ -23,9 +23,8 @@ impl Paths {
         let runtime_dir = match env::var_os("PASS_SECRET_BROKER_RUNTIME_DIR") {
             Some(value) => PathBuf::from(value),
             None => {
-                let base = env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| {
-                    Error::Config("XDG_RUNTIME_DIR is not set".into())
-                })?;
+                let base = env::var_os("XDG_RUNTIME_DIR")
+                    .ok_or_else(|| Error::Config("XDG_RUNTIME_DIR is not set".into()))?;
                 PathBuf::from(base).join("pass-secret-broker")
             }
         };
@@ -37,9 +36,7 @@ impl Paths {
                     Some(value) => PathBuf::from(value),
                     None => {
                         let home = env::var_os("HOME").ok_or_else(|| {
-                            Error::Config(
-                                "HOME and XDG_CONFIG_HOME are both unset".into(),
-                            )
+                            Error::Config("HOME and XDG_CONFIG_HOME are both unset".into())
                         })?;
                         PathBuf::from(home).join(".config")
                     }
@@ -102,13 +99,14 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
             }
             let mode = meta.permissions().mode() & 0o777;
             if mode != 0o700 {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |e| {
                         Error::Config(format!(
                             "cannot tighten permissions on {}: {e}",
                             path.display()
                         ))
-                    })?;
+                    },
+                )?;
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

@@ -6,18 +6,14 @@
 
 #[cfg(feature = "test-support")]
 mod imp {
-    use std::{
-        collections::HashMap,
-        time::Duration,
-    };
+    use std::{collections::HashMap, time::Duration};
 
     use clap::{Parser, Subcommand};
     use futures_util::StreamExt;
     use pass_secret_broker::{paths::Paths, registry::Registry};
     use zbus::{
         message::{Flags, Message, Type},
-        OwnedObjectPath,
-        Connection, MatchRule, MessageStream, Variant,
+        Connection, MatchRule, MessageStream, OwnedObjectPath, Variant,
     };
 
     #[derive(Debug, Parser)]
@@ -100,14 +96,8 @@ mod imp {
                 use std::os::unix::fs::{symlink, PermissionsExt};
                 let target = registry.dir().join(format!("target-{pid}"));
                 let starttime = pass_secret_broker::procfs::starttime(pid)?;
-                std::fs::write(
-                    &target,
-                    format!("{starttime} {}\n", args.app),
-                )?;
-                std::fs::set_permissions(
-                    &target,
-                    std::fs::Permissions::from_mode(0o600),
-                )?;
+                std::fs::write(&target, format!("{starttime} {}\n", args.app))?;
+                std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
                 let entry = registry.dir().join(pid.to_string());
                 let _ = std::fs::remove_file(&entry);
                 symlink(&target, &entry)?;
@@ -166,10 +156,8 @@ mod imp {
                     .await;
                 match reply {
                     Ok(msg) => {
-                        let (unlocked, locked): (
-                            Vec<OwnedObjectPath>,
-                            Vec<OwnedObjectPath>,
-                        ) = msg.body().deserialize()?;
+                        let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) =
+                            msg.body().deserialize()?;
                         let all: Vec<String> = unlocked
                             .iter()
                             .chain(locked.iter())
@@ -182,9 +170,7 @@ mod imp {
             }
             Mode::GetSecret { path } => {
                 let path = OwnedObjectPath::try_from(path.as_str())?;
-                let session = OwnedObjectPath::try_from(
-                    "/org/freedesktop/secrets/session/1",
-                )?;
+                let session = OwnedObjectPath::try_from("/org/freedesktop/secrets/session/1")?;
                 let reply = connection
                     .call_method(
                         Some("org.freedesktop.secrets"),
@@ -212,8 +198,7 @@ mod imp {
                 }
             }
             Mode::Complex => {
-                let map =
-                    HashMap::from([("k".to_string(), "v".to_string())]);
+                let map = HashMap::from([("k".to_string(), "v".to_string())]);
                 let paths = vec![OwnedObjectPath::try_from("/test/path")?];
                 let bytes = vec![0u8, 1, 2, 255];
                 let reply = connection
@@ -263,9 +248,7 @@ mod imp {
                     .interface("org.example.Test")
                     .member("Ping")
                     .build()?;
-                let mut signals =
-                    MessageStream::for_match_rule(rule, &connection, None)
-                        .await?;
+                let mut signals = MessageStream::for_match_rule(rule, &connection, None).await?;
 
                 // Register this connection as a caller before the provider
                 // emits. These calls may fail for an unregistered client; the
@@ -279,19 +262,15 @@ mod imp {
                         &("watch",),
                     )
                     .await;
-                let deadline = tokio::time::Instant::now()
-                    + Duration::from_millis(listen_ms);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(listen_ms);
                 loop {
-                    let remaining = deadline
-                        .saturating_duration_since(tokio::time::Instant::now());
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
                     match tokio::time::timeout(remaining, signals.next()).await {
                         Ok(Some(Ok(msg))) => {
-                            if let Ok((payload,)) =
-                                msg.body().deserialize::<(String,)>()
-                            {
+                            if let Ok((payload,)) = msg.body().deserialize::<(String,)>() {
                                 println!("SIGNAL {payload}");
                             }
                         }
@@ -306,9 +285,7 @@ mod imp {
                     .interface("org.example.Test")
                     .member("Ping")
                     .build()?;
-                let mut signals =
-                    MessageStream::for_match_rule(rule, &connection, None)
-                        .await?;
+                let mut signals = MessageStream::for_match_rule(rule, &connection, None).await?;
 
                 let _ = connection
                     .call_method(
@@ -333,19 +310,15 @@ mod imp {
                 connection.send(&spoof).await?;
                 connection.flush().await?;
 
-                let deadline = tokio::time::Instant::now()
-                    + Duration::from_millis(listen_ms);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(listen_ms);
                 loop {
-                    let remaining = deadline
-                        .saturating_duration_since(tokio::time::Instant::now());
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
                         break;
                     }
                     match tokio::time::timeout(remaining, signals.next()).await {
                         Ok(Some(Ok(msg))) => {
-                            if let Ok((payload,)) =
-                                msg.body().deserialize::<(String,)>()
-                            {
+                            if let Ok((payload,)) = msg.body().deserialize::<(String,)>() {
                                 println!("SIGNAL {payload}");
                             }
                         }

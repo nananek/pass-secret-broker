@@ -4,8 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use pass_secret_broker::{
-    broker, config::Config, paths::Paths, provider_run, registry::Registry,
-    Error, Result,
+    broker, config::Config, paths::Paths, provider_run, registry::Registry, Error, Result,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -62,8 +61,7 @@ enum Command {
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("info")),
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .with_writer(std::io::stderr)
         .init();
@@ -112,9 +110,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             socket,
             die_with_parent,
             command,
-        } => {
-            provider_run::run(app, socket, command, die_with_parent).await
-        }
+        } => provider_run::run(app, socket, command, die_with_parent).await,
         Command::Check => {
             let config = Config::load(&paths.config_path)?;
             println!(

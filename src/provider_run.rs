@@ -37,12 +37,10 @@ pub async fn run(
         ));
     }
 
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .map_err(|e| Error::Internal(format!("cannot install SIGTERM handler: {e}")))?;
-    let mut sigint =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            .map_err(|e| Error::Internal(format!("cannot install SIGINT handler: {e}")))?;
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| Error::Internal(format!("cannot install SIGTERM handler: {e}")))?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| Error::Internal(format!("cannot install SIGINT handler: {e}")))?;
 
     let paths = Paths::from_env()?;
     paths.ensure_runtime()?;
@@ -68,19 +66,14 @@ pub async fn run(
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| {
-            Error::Provider(format!("cannot start dbus-daemon: {e}"))
-        })?;
+        .map_err(|e| Error::Provider(format!("cannot start dbus-daemon: {e}")))?;
 
     if let Err(e) = wait_for_bus(&socket, &mut daemon).await {
         let _ = daemon.kill().await;
         cleanup(&socket, &config_path);
         return Err(e);
     }
-    info!(
-        "private bus for '{app}' is ready at {}",
-        socket.display()
-    );
+    info!("private bus for '{app}' is ready at {}", socket.display());
 
     let address = format!("unix:path={}", socket.display());
     let mut child = match Command::new(&command[0])
@@ -146,9 +139,7 @@ fn install_parent_death_signal() -> Result<()> {
         ));
     }
     if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
-        return Err(Error::Provider(
-            "cannot install parent-death signal".into(),
-        ));
+        return Err(Error::Provider("cannot install parent-death signal".into()));
     }
     // Close the race where the parent died between the first getppid and
     // prctl: in that case the signal would be delivered to init instead.

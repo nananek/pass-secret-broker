@@ -43,10 +43,7 @@ impl CallerResolver {
     /// Returns the app id, or `None` for any fail-closed denial. Internal
     /// failures are logged and also become `None`, so a broker bug cannot turn
     /// into an allow.
-    pub async fn resolve(
-        &self,
-        sender: &UniqueName<'_>,
-    ) -> Option<String> {
+    pub async fn resolve(&self, sender: &UniqueName<'_>) -> Option<String> {
         let bus_name = match BusName::try_from(sender.as_str()) {
             Ok(name) => name.to_owned(),
             Err(e) => {
@@ -55,11 +52,7 @@ impl CallerResolver {
             }
         };
 
-        let pid = match self
-            .dbus
-            .get_connection_unix_process_id(bus_name)
-            .await
-        {
+        let pid = match self.dbus.get_connection_unix_process_id(bus_name).await {
             Ok(pid) => pid,
             Err(e) => {
                 warn!("GetConnectionUnixProcessID failed for {sender}: {e}");
@@ -102,10 +95,7 @@ impl CallerResolver {
 
         match self.config.direct_app_for_exe(&exe) {
             Some(app) => {
-                debug!(
-                    "pid {pid} resolved via exe {} to '{app}'",
-                    exe.display()
-                );
+                debug!("pid {pid} resolved via exe {} to '{app}'", exe.display());
                 Some(app.to_string())
             }
             None => {
@@ -144,9 +134,6 @@ mod tests {
             cfg.direct_app_for_exe(&PathBuf::from("/usr/bin/thunar-evil")),
             None
         );
-        assert_eq!(
-            cfg.direct_app_for_exe(&PathBuf::from("/tmp/thunar")),
-            None
-        );
+        assert_eq!(cfg.direct_app_for_exe(&PathBuf::from("/tmp/thunar")), None);
     }
 }

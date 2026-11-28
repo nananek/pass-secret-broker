@@ -11,12 +11,7 @@ mod imp {
     use std::{collections::HashMap, time::Duration};
 
     use clap::Parser;
-    use zbus::{
-        connection::Builder,
-        message::Message,
-        OwnedObjectPath,
-        Variant,
-    };
+    use zbus::{connection::Builder, message::Message, OwnedObjectPath, Variant};
 
     #[derive(Debug, Parser)]
     struct Args {
@@ -54,10 +49,7 @@ mod imp {
             &self,
             items: Vec<OwnedObjectPath>,
             session: OwnedObjectPath,
-        ) -> HashMap<
-            OwnedObjectPath,
-            (OwnedObjectPath, Vec<u8>, String, Vec<u8>),
-        > {
+        ) -> HashMap<OwnedObjectPath, (OwnedObjectPath, Vec<u8>, String, Vec<u8>)> {
             let mut out = HashMap::new();
             for item in items {
                 if item == self.item {
@@ -80,55 +72,34 @@ mod imp {
             _algorithm: String,
             _input: Variant<'_>,
         ) -> (Variant<'static>, OwnedObjectPath) {
-            (
-                Variant::from(String::new()),
-                self.session.clone(),
-            )
+            (Variant::from(String::new()), self.session.clone())
         }
 
         #[zbus(name = "ReadAlias")]
         fn read_alias(&self, _name: String) -> OwnedObjectPath {
-            OwnedObjectPath::try_from("/org/freedesktop/secrets/collection/default")
-                .unwrap()
+            OwnedObjectPath::try_from("/org/freedesktop/secrets/collection/default").unwrap()
         }
 
         #[zbus(name = "SetAlias")]
-        fn set_alias(
-            &self,
-            _name: String,
-            _collection: OwnedObjectPath,
-        ) {
-        }
+        fn set_alias(&self, _name: String, _collection: OwnedObjectPath) {}
 
-        fn unlock(
-            &self,
-            objects: Vec<OwnedObjectPath>,
-        ) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
+        fn unlock(&self, objects: Vec<OwnedObjectPath>) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
             (
                 objects,
-                OwnedObjectPath::try_from("/org/freedesktop/secrets/prompt/unlock")
-                    .unwrap(),
+                OwnedObjectPath::try_from("/org/freedesktop/secrets/prompt/unlock").unwrap(),
             )
         }
 
-        fn lock(
-            &self,
-            objects: Vec<OwnedObjectPath>,
-        ) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
+        fn lock(&self, objects: Vec<OwnedObjectPath>) -> (Vec<OwnedObjectPath>, OwnedObjectPath) {
             (
                 objects,
-                OwnedObjectPath::try_from("/org/freedesktop/secrets/prompt/lock")
-                    .unwrap(),
+                OwnedObjectPath::try_from("/org/freedesktop/secrets/prompt/lock").unwrap(),
             )
         }
 
         #[zbus(name = "ChangeLock")]
-        fn change_lock(
-            &self,
-            _collection: OwnedObjectPath,
-        ) -> OwnedObjectPath {
-            OwnedObjectPath::try_from("/org/freedesktop/secrets/prompt/lock")
-                .unwrap()
+        fn change_lock(&self, _collection: OwnedObjectPath) -> OwnedObjectPath {
+            OwnedObjectPath::try_from("/org/freedesktop/secrets/prompt/lock").unwrap()
         }
     }
 
@@ -148,11 +119,7 @@ mod imp {
         }
 
         #[zbus(name = "SetSecret")]
-        fn set_secret(
-            &self,
-            _secret: (OwnedObjectPath, Vec<u8>, String, Vec<u8>),
-        ) {
-        }
+        fn set_secret(&self, _secret: (OwnedObjectPath, Vec<u8>, String, Vec<u8>)) {}
 
         fn delete(&self) -> OwnedObjectPath {
             OwnedObjectPath::try_from("/").unwrap()
@@ -193,15 +160,13 @@ mod imp {
             map: HashMap<String, String>,
             paths: Vec<OwnedObjectPath>,
             bytes: Vec<u8>,
-        ) -> (HashMap<String, String>, Vec<OwnedObjectPath>, Vec<u8>)
-        {
+        ) -> (HashMap<String, String>, Vec<OwnedObjectPath>, Vec<u8>) {
             (map, paths, bytes)
         }
 
         fn echo_variant(&self, value: Variant<'_>) -> String {
             format!("{}:{value}", self.app)
         }
-
     }
 
     pub fn main() {
@@ -220,8 +185,7 @@ mod imp {
         let app = args.app;
         let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")?;
         let item = OwnedObjectPath::try_from(format!("/item/{app}/1"))?;
-        let session =
-            OwnedObjectPath::try_from("/org/freedesktop/secrets/session/1")?;
+        let session = OwnedObjectPath::try_from("/org/freedesktop/secrets/session/1")?;
 
         let service = Service {
             app: app.clone(),
@@ -231,22 +195,9 @@ mod imp {
         let connection = Builder::address(address.as_str())
             .name("org.freedesktop.secrets")
             .serve_at("/org/freedesktop/secrets", service)
-            .serve_at(
-                "/org/freedesktop/secrets/session/1",
-                Session,
-            )
-            .serve_at(
-                item.as_str(),
-                Item {
-                    app: app.clone(),
-                },
-            )
-            .serve_at(
-                "/test",
-                TestIface {
-                    app: app.clone(),
-                },
-            )
+            .serve_at("/org/freedesktop/secrets/session/1", Session)
+            .serve_at(item.as_str(), Item { app: app.clone() })
+            .serve_at("/test", TestIface { app: app.clone() })
             .build()
             .await?;
 
@@ -257,12 +208,8 @@ mod imp {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                let Ok(msg) = Message::signal(
-                    "/test",
-                    "org.example.Test",
-                    "Ping",
-                )
-                .build(&(signal_app.as_str(),))
+                let Ok(msg) = Message::signal("/test", "org.example.Test", "Ping")
+                    .build(&(signal_app.as_str(),))
                 else {
                     break;
                 };

@@ -53,18 +53,12 @@ impl Registry {
                     )));
                 }
                 if meta.permissions().mode() & 0o777 != 0o700 {
-                    fs::set_permissions(
-                        &self.dir,
-                        fs::Permissions::from_mode(0o700),
-                    )?;
+                    fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir_all(&self.dir)?;
-                fs::set_permissions(
-                    &self.dir,
-                    std::fs::Permissions::from_mode(0o700),
-                )?;
+                fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
             }
             Err(e) => return Err(e.into()),
         }
@@ -82,9 +76,8 @@ impl Registry {
             return Err(Error::Registry("pid must be greater than zero".into()));
         }
         validate_app_id(app)?;
-        let starttime = procfs::starttime(pid).map_err(|e| {
-            Error::Registry(format!("cannot register pid {pid}: {e}"))
-        })?;
+        let starttime = procfs::starttime(pid)
+            .map_err(|e| Error::Registry(format!("cannot register pid {pid}: {e}")))?;
 
         self.ensure_dir()?;
         let final_path = self.entry_path(pid);
@@ -173,8 +166,7 @@ impl Registry {
         }
 
         let mut fields = raw.split_whitespace();
-        let (Some(starttime_raw), Some(app), None) =
-            (fields.next(), fields.next(), fields.next())
+        let (Some(starttime_raw), Some(app), None) = (fields.next(), fields.next(), fields.next())
         else {
             return Err(Error::Registry(format!(
                 "{} must contain exactly '<starttime> <app-id>'",
@@ -182,16 +174,10 @@ impl Registry {
             )));
         };
         let starttime = starttime_raw.parse::<u64>().map_err(|_| {
-            Error::Registry(format!(
-                "{} has a non-numeric starttime",
-                path.display()
-            ))
+            Error::Registry(format!("{} has a non-numeric starttime", path.display()))
         })?;
         validate_app_id(app).map_err(|_| {
-            Error::Registry(format!(
-                "{} contains an invalid app id",
-                path.display()
-            ))
+            Error::Registry(format!("{} contains an invalid app id", path.display()))
         })?;
 
         if !procfs::starttime_matches(pid, starttime) {
