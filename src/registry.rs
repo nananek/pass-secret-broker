@@ -123,7 +123,9 @@ impl Registry {
         let path = self.entry_path(pid);
         let file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            // A FIFO in the registry must not block the broker in open(2).
+            // The regular-file check below rejects it before any read.
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
         {
             Ok(file) => file,
@@ -275,6 +277,28 @@ mod tests {
         fs::write(&target, "1 joplin\n").unwrap();
         std::os::unix::fs::symlink(&target, reg.entry_path(pid)).unwrap();
         assert!(reg.lookup(pid).is_err());
+    }
+
+    #[test]
+    fn fifo_entry_is_rejected_without_blocking() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+
+        let (_tmp, reg) = registry();
+        let pid = std::process::id();
+        let path = reg.entry_path(pid);
+        let c_path = CString::new(path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+        let reg2 = reg.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(reg2.lookup(pid).is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(true),
+            "lookup must reject a FIFO without blocking"
+        );
     }
 
     #[test]

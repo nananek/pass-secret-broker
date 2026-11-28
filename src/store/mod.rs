@@ -846,6 +846,29 @@ mod tests {
         assert!(Store::open(tmp.path().join("store")).is_err());
     }
 
+    #[test]
+    fn rejects_fifo_metadata_without_blocking() {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt, sync::mpsc, time::Duration};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("store");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let metadata = path.join("metadata.json");
+        let c_metadata = CString::new(metadata.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_metadata.as_ptr(), 0o600) }, 0);
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Store::open(path).is_err());
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)),
+            Ok(true),
+            "Store::open must reject a FIFO without blocking"
+        );
+    }
+
     #[tokio::test]
     async fn metadata_rejects_missing_alias_target() {
         let (tmp, store) = temp_store();

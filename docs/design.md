@@ -90,6 +90,9 @@ broker は D-Bus の sender unique name から
   exe allowlist にあるものだけ app ID に map する。
 - registry がある場合は registry を優先する。registry が malformed な
   場合は `[[direct]]` に fallback しない。
+- broker は `/proc/<pid>/status` の effective UID が自分の effective UID と
+  一致することを確認してから app を解決する。`/proc/<pid>/cmdline` は別 UID
+  のプロセスでも読めるため、cmdline fallback の前にこの確認を置く。
 - broker は `[[direct]]` の照合に `/proc/<pid>/exe` を使う。broker の
   unit が user namespace を作る場合、namespace 外のプロセスでは readlink が
   EACCES になる (ADR-022)。このときだけ `/proc/<pid>/cmdline` の argv[0] を

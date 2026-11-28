@@ -250,6 +250,9 @@ systemctl --user enable --now pass-secret-service.service
 
 - sandbox 内のアプリは、自分に対応付けられた provider の store しか
   見られません。
+- broker は呼び出し元プロセスの effective UID が自分と同じことを確認して
+  から app を解決します。`[[direct]]` の cmdline fallback も、別 UID の
+  プロセスは解決しません。
 - アプリ A がアプリ B の item path を推測して `GetSecret` しても、broker は
   A の provider にしか転送しません。B の store には到達しません。
 - registry は sandbox から見えません。アプリは別のアプリ ID を偽装できません。

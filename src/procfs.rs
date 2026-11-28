@@ -45,6 +45,45 @@ pub fn starttime(pid: u32) -> Result<u64> {
     parse_starttime(&stat)
 }
 
+/// Returns the effective UID from `/proc/<pid>/status`.
+///
+/// `/proc/<pid>/status` stays readable for processes of other users even when
+/// `/proc/<pid>/exe` is not. The broker must compare this value before using
+/// the cmdline fallback.
+pub fn uid(pid: u32) -> Result<u32> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))
+        .map_err(|e| Error::Proc(format!("cannot read /proc/{pid}/status: {e}")))?;
+    parse_uid(&status)
+}
+
+fn parse_uid(status: &str) -> Result<u32> {
+    let line = status
+        .lines()
+        .find(|line| line.starts_with("Uid:"))
+        .ok_or_else(|| Error::Proc("malformed /proc/<pid>/status: missing Uid".into()))?;
+    // Uid: real effective saved fs
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() < 5 {
+        return Err(Error::Proc(
+            "malformed /proc/<pid>/status: short Uid".into(),
+        ));
+    }
+    fields[2]
+        .parse::<u32>()
+        .map_err(|_| Error::Proc("malformed /proc/<pid>/status: non-numeric Uid".into()))
+}
+
+fn ensure_same_uid(pid: u32) -> Result<()> {
+    let uid = uid(pid)?;
+    let euid = unsafe { libc::geteuid() };
+    if uid != euid {
+        return Err(Error::Proc(format!(
+            "pid {pid} runs as uid {uid}, expected {euid}"
+        )));
+    }
+    Ok(())
+}
+
 /// Verifies that the pid is still the same process that the caller saw when
 /// the starttime was recorded.
 pub fn starttime_matches(pid: u32, expected: u64) -> bool {
@@ -114,6 +153,7 @@ fn parse_cmdline_argv0(raw: &[u8]) -> std::result::Result<PathBuf, &'static str>
 }
 
 fn checked<T>(pid: u32, read: impl FnOnce(u32) -> Result<T>) -> Result<T> {
+    ensure_same_uid(pid)?;
     let before = starttime(pid)?;
     let value = read(pid)?;
     let after = starttime(pid)?;
@@ -135,10 +175,11 @@ pub fn cmdline_path_checked(pid: u32) -> Result<PathBuf> {
 
 /// Resolves the executable used for a `[[direct]]` rule.
 ///
-/// `/proc/<pid>/exe` is the primary source. When it is EACCES (for example a
-/// broker in a systemd mount namespace looking at a process outside it), fall
-/// back to argv[0] in `/proc/<pid>/cmdline`. Any other error, and any failed
-/// cmdline parse, is a denial.
+/// The process must run as the broker's effective UID. `/proc/<pid>/exe` is
+/// the primary source. When it is EACCES (for example a broker in a systemd
+/// mount namespace looking at a process outside it), fall back to argv[0] in
+/// `/proc/<pid>/cmdline`. Any other error, and any failed cmdline parse, is a
+/// denial.
 pub fn executable_path_checked(pid: u32) -> Result<(PathBuf, ExeSource)> {
     checked(pid, |pid| match read_exe_link(pid) {
         Ok(path) => Ok((path, ExeSource::Exe)),
@@ -170,6 +211,20 @@ mod tests {
     fn rejects_truncated_stat() {
         assert!(parse_starttime("1 (x) S 1 2").is_err());
         assert!(parse_starttime("not a stat line").is_err());
+    }
+
+    #[test]
+    fn parses_effective_uid() {
+        let status = "Name:\tapp\nUid:\t1000\t1001\t1002\t1003\nGid:\t1000\n";
+        assert_eq!(parse_uid(status).unwrap(), 1001);
+        assert!(parse_uid("Name:\tapp\n").is_err());
+        assert!(parse_uid("Uid:\t1000\t1001\n").is_err());
+        assert!(parse_uid("Uid:\t1000\tx\t1002\t1003\n").is_err());
+    }
+
+    #[test]
+    fn own_process_has_the_expected_uid() {
+        ensure_same_uid(std::process::id()).unwrap();
     }
 
     #[test]

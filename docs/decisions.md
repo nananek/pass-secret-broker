@@ -326,6 +326,9 @@
     拒否する。読み取り自体も上限を設ける。
   - 読み取りの前後で `/proc/<pid>/stat` の starttime を比較し、
     PID 再利用を検出したら拒否する。
+  - `/proc/<pid>/status` の effective UID が broker の effective UID と
+    一致することを、exe / cmdline の読み取り前に確認する。`cmdline` は別
+    UID のプロセスでも読めるため、この確認を省略しない。
 - Limitation:
   - argv[0] は同一 UID のプロセスが自由に設定できる。ADR-009 と同じく
     threat model 外とする。exe の照合でも同一 UID は同じ exe を exec
