@@ -95,27 +95,42 @@ impl CallerResolver {
             }
         }
 
-        let exe = match procfs::exe_path_checked(pid) {
-            Ok(exe) => exe,
+        let (exe, source) = match procfs::executable_path_checked(pid) {
+            Ok(resolved) => resolved,
             Err(e) => {
-                debug!("cannot resolve exe for pid {pid}: {e}");
+                debug!("cannot resolve executable for pid {pid}: {e}");
                 return None;
             }
         };
+        if source == procfs::ExeSource::Cmdline {
+            // The path came from argv[0], which the same UID can set. Do not
+            // log it: it is not a trusted filesystem path.
+            debug!("pid {pid} is using the /proc/<pid>/cmdline fallback");
+        }
 
         match self.config.direct_app_for_exe(&exe) {
             Some(app) => {
-                debug!("pid {pid} resolved via exe {} to '{app}'", exe.display());
+                if source == procfs::ExeSource::Exe {
+                    debug!("pid {pid} resolved via exe {} to '{app}'", exe.display());
+                } else {
+                    debug!("pid {pid} resolved via cmdline fallback to '{app}'");
+                }
                 Some(ResolvedCaller {
                     app: app.to_string(),
                     pid,
                 })
             }
             None => {
-                debug!(
-                    "pid {pid} ({}) is not registered and has no direct rule",
-                    exe.display()
-                );
+                if source == procfs::ExeSource::Exe {
+                    debug!(
+                        "pid {pid} ({}) is not registered and has no direct rule",
+                        exe.display()
+                    );
+                } else {
+                    debug!(
+                        "pid {pid} is not registered and its cmdline fallback has no direct rule"
+                    );
+                }
                 None
             }
         }

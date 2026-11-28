@@ -90,8 +90,19 @@ broker は D-Bus の sender unique name から
   exe allowlist にあるものだけ app ID に map する。
 - registry がある場合は registry を優先する。registry が malformed な
   場合は `[[direct]]` に fallback しない。
+- broker は `[[direct]]` の照合に `/proc/<pid>/exe` を使う。broker の
+  unit が user namespace を作る場合、namespace 外のプロセスでは readlink が
+  EACCES になる (ADR-022)。このときだけ `/proc/<pid>/cmdline` の argv[0] を
+  exe とみなす。exe が読めた場合と EACCES 以外の error では cmdline を
+  使わない。
+- cmdline fallback は argv[0] が絶対パスのときだけ受け付ける。空、相対
+  パス、非 UTF-8、NUL 終端の無い entry、4096 bytes を超える entry は拒否
+  する。読み取りの前後で starttime を照合し、PID 再利用を検出したら拒否
+  する。
 - exe allow は registry より弱い (同一 UID が同じ exe を exec できる)。
-  同一 UID の unsandboxed プロセスは threat model 外とする。
+  cmdline fallback では、同じ UID が argv[0] を偽装できる。どちらも
+  sandbox 内の app には影響しない。同一 UID の unsandboxed プロセスは
+  threat model 外とする。
 
 ## 5. broker の D-Bus 動作
 
@@ -432,6 +443,9 @@ max_concurrent_calls = 128
 | registry に caller が無い | `AccessDenied` |
 | registry の starttime 不一致 | `AccessDenied` |
 | app が config に無い | `AccessDenied` |
+| `/proc/<pid>/exe` が EACCES で cmdline も読めない | `AccessDenied` |
+| cmdline の argv[0] が空・相対パス・非 UTF-8・長大 | `AccessDenied` |
+| exe 解決の前後で starttime が変わる | `AccessDenied` |
 | provider が未起動 | 起動を試みる。失敗したら D-Bus error |
 | provider が途中で停止する | 次の call で再起動。失敗したら error |
 | store が無い / symlink / 所有者違い | provider 起動失敗。broker は `ServiceUnknown` |
@@ -477,6 +491,11 @@ rollback は旧 `pass-secret-service.service` を session bus の owner に
 - GPG recipient validation / timeout / 平文 zeroize（unit と fake gpg）
 - file mode 0600 / dir 0700
 - startup で invalid entry を skip して panic しない
+- cmdline fallback: 空、NUL 終端なし、非 UTF-8、相対パス、長大な entry を
+  拒否する。サイズ上限ちょうどの argv[0] は受理する
+- `/proc/<pid>/exe` が EACCES のとき cmdline を使い、読めたときは argv[0] を
+  使わない
+- starttime 不一致で拒否する
 
 ### integration
 
@@ -489,8 +508,14 @@ rollback は旧 `pass-secret-service.service` を session bus の owner に
 - invalid collection dir / invalid metadata で再起動が panic しない
 - session の sender が違う `GetSecret` で復号が走らない
 - IV 長不正で panic せず `InvalidArgs`
+- `PR_SET_DUMPABLE=0` の client を `[[direct]]` で解決する (exe は EACCES、
+  cmdline は読める)
+- exe が読める client では argv[0] の偽装で `[[direct]]` を通過しない
 - provider / broker 再起動後の再試行
 - `provider-run` の SIGTERM 後 socket cleanup
+- systemd user manager の sandbox 内の broker から、sandbox 外の client を
+  `[[direct]]` で解決する。CI で unprivileged user namespace を作れない
+  場合は `tests/systemd/proc_exe_sandbox.sh` を手動で実行する。
 
 ### regression (external review から移植)
 

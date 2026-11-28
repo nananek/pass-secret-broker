@@ -78,6 +78,8 @@ cargo test --features test-support
 テストの範囲は次のとおりです。
 
 - registry のパース、古い starttime、symlink、大きすぎる entry、0600
+- `/proc/<pid>/cmdline` の argv[0] parse (空、NUL 終端なし、非 UTF-8、
+  相対パス、長大な entry) と exe → cmdline fallback
 - アプリ ID のパストラバーサル拒否、設定の typo 拒否
 - raw message の転送 (dict、object path、byte array、variant、
   file descriptor なし)
@@ -122,6 +124,12 @@ app = "thunar"
 `[apps.<id>]` に無いアプリは拒否されます。アプリ ID は
 `[A-Za-z0-9._-]` のみ、先頭は英数字で、`..` を含められません。
 
+broker は通常 `/proc/<pid>/exe` で exe を照合します。systemd unit の
+mount namespace 内から、その外側のプロセスの exe が EACCES になる場合は、
+`/proc/<pid>/cmdline` の argv[0] を使います (ADR-022)。argv[0] は絶対パス
+だけを受け付け、前後で starttime を確認して PID 再利用を拒否します。
+argv[0] は同一 UID が偽装できるため、`[[direct]]` の脅威モデルは変わりません。
+
 provider の起動方法を変える場合は次のとおりです。
 
 ```toml
@@ -149,7 +157,9 @@ sandbox の `$XDG_RUNTIME_DIR` には bind しません。proxy 終了時の削�
 
 ### 3. systemd user unit
 
-`contrib/systemd/` の unit を `/etc/systemd/user/` に置きます。
+パッケージは `contrib/systemd/` の unit を systemd の user unit
+ディレクトリに置きます。手動で入れる場合も同じファイルを使い、`/etc` に
+別内容の full unit を作らないでください。
 
 - `pass-secret-broker.service` — session bus の `org.freedesktop.secrets` を所有
 - `pass-secret-provider@.service` — アプリごとの private bus + provider
@@ -171,6 +181,13 @@ unit は capability をすべて無効にし、`AF_UNIX` 以外の socket を禁
 ホームディレクトリを原則読み取り専用にしています。broker の runtime
 directory は `RuntimeDirectoryPreserve=yes` により、broker の再起動後も
 registry を残します。
+
+broker の unit は `PrivateTmp` / `ProtectSystem` / `ProtectHome` /
+`PrivateDevices` による mount namespace を作るため、その外側のプロセスの
+`/proc/<pid>/exe` は読めません。`[[direct]]` は cmdline fallback で解決する
+ので、unit の hardening を緩めたり `/etc/systemd/user/` に full unit を
+置いたりしないでください。`contrib/systemd/` の unit を正とし、ansible は
+enable するだけにします。
 
 systemd user unit では `ProtectKernelTunables=` / `ProtectKernelModules=` /
 `ProtectKernelLogs=` / `ProtectControlGroups=` / `ProtectClock=` /
@@ -272,7 +289,8 @@ method、object path を journal に記録します。secret の値、label、at
 - file descriptor を伴うメッセージは転送時に複製します。
 - `last-accessor` は内蔵 provider にはありません。broker の接続が 1 つで、
   provider から元のアプリプロセスを特定できないためです。
-- `[[direct]]` は同一 UID の exe 偽装に弱いです (脅威モデル外)。sandbox 内の
+- `[[direct]]` は同一 UID の exe / argv[0] 偽装に弱いです (脅威モデル外)。
+  cmdline fallback も argv[0] を信頼するため、同じ強度です。sandbox 内の
   アプリは registry 付きの proxy 経由なので影響を受けません。
 
 ## ライセンス

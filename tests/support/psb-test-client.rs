@@ -29,6 +29,10 @@ mod imp {
         /// After registering, replace the entry with a symlink.
         #[arg(long)]
         symlink_registry: bool,
+        /// Set PR_SET_DUMPABLE=0 so that /proc/<pid>/exe is unreadable to the
+        /// broker even though /proc/<pid>/cmdline remains readable.
+        #[arg(long)]
+        nondumpable: bool,
         #[command(subcommand)]
         mode: Mode,
     }
@@ -174,6 +178,17 @@ mod imp {
     }
 
     async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+        if args.nondumpable {
+            let rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+            if rc != 0 {
+                return Err(format!(
+                    "cannot clear dumpable flag: {}",
+                    std::io::Error::last_os_error()
+                )
+                .into());
+            }
+        }
+
         if args.register {
             let paths = Paths::from_env()?;
             let registry = Registry::new(paths.registry_dir)?;
