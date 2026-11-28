@@ -86,9 +86,17 @@ broker は D-Bus の sender unique name から
 - unsandboxed の app は registry を持たない。config の `[[direct]]`
   exe allowlist にあるものだけ app ID に map する。Thunar / GVfs は
   これを使う。allowlist に無いもの (Chromium 等) は拒否する。
+- broker は `[[direct]]` の照合に `/proc/<pid>/exe` を使う。broker の
+  unit が user namespace を作る場合、namespace 外のプロセスでは
+  readlink が EACCES になる (ADR-011)。このときだけ
+  `/proc/<pid>/cmdline` の argv[0] を exe とみなす。exe が読めた場合は
+  cmdline を使わない。
+- cmdline fallback は argv[0] が絶対パスのときだけ受け付ける。読み取りの
+  前後で starttime を照合し、PID 再利用を検出したら拒否する。
 - exe allow は registry より弱い (同一 UID が同じ exe を exec できる)。
-  sandbox 内の app は必ず registry 付き proxy 経由なので、exe 偽装の
-  影響は受けない。同一 UID の unsandboxed プロセスは threat model 外とする。
+  cmdline fallback では、同じ UID が argv[0] を偽装できる。どちらも
+  sandbox 内の app には影響しない。同一 UID の unsandboxed プロセスは
+  threat model 外とする。
 
 ## 5. broker の D-Bus 動作
 
@@ -146,6 +154,11 @@ pass-secret-provider@.service
 private bus の起動・停止方法、`%i` の escaping、`dbus-daemon` の
 lifecycle は実装時に確定する。broker は socket が無ければ
 `systemctl --user start pass-secret-provider@<app>.service` を呼ぶ。
+
+provider の vendor unit は `ProtectHome` / `ProtectSystem` / `PrivateTmp` /
+`ReadWritePaths` を維持する。provider は secret と GPG を扱うため、
+broker より強い sandbox を保つ。broker 側の cmdline fallback は
+provider の unit には影響しない。
 
 ### 6.2 store
 
@@ -263,6 +276,9 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 | registry に caller が無い | `AccessDenied` |
 | registry の starttime 不一致 | `AccessDenied` |
 | app が config に無い | `AccessDenied` |
+| `/proc/<pid>/exe` も cmdline も読めない | `AccessDenied` |
+| cmdline の argv[0] が空・相対パス・長大 | `AccessDenied` |
+| exe 読み取り前後で starttime が変わる | `AccessDenied` |
 | provider が未起動 | 起動を試みる。失敗したら D-Bus error |
 | provider が途中で停止する | 次の call で再起動。失敗したら error |
 | broker が停止する | 全 app の secrets が error。共有 store へ fallback しない |
@@ -272,10 +288,16 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 
 - 新 repo: `pass-secret-broker` (this repo)。
 - `[nekono]` package: `pass-secret-broker`。binary は `/usr/bin/pass-secret-broker`。
-- systemd-user unit は `ansible-nekonodesk` 側で
-  `/etc/systemd/user/` に配備する。
+- systemd-user unit は package の `contrib/systemd/` を正とし、
+  `ansible-nekonodesk` は unit を enable するだけにする (ADR-011)。
+  `/etc/systemd/user/` に full unit を置かない。
   - `pass-secret-broker.service`
   - `pass-secret-provider@.service`
+  - broker の vendor unit は `PrivateTmp` / `ProtectSystem` /
+    `ProtectHome` / `PrivateDevices` / `ReadWritePaths` を維持する。
+    sandbox 内では `/proc/<pid>/exe` が読めないため、cmdline fallback を
+    使う。argv[0] の偽装が threat model 外であることを unit のコメントに
+    書く。
 - dotfiles 側:
   - `bin/{joplin,geary,aria,discord}` に registry 登録を追加
   - `~/.config/pass-secret-broker/apps.toml`
@@ -292,6 +314,10 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 - app ID → provider / store の解決
 - unknown caller の deny
 - D-Bus error の mapping
+- cmdline fallback: 空、NUL 終端なし、非 UTF-8、相対パス、長大な
+  entry、複数 NUL を拒否する
+- `/proc/<pid>/exe` が EACCES のとき cmdline を使い、読めたときは使わない
+- starttime 不一致で拒否する
 
 ### integration
 
@@ -302,6 +328,9 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 - Joplin のリンククリック (portal OpenURI) と通知が動く
 - broker / provider 再起動後の再試行
 - `secret-tool` で store を直接覗けないこと
+- systemd user manager の sandbox 内の broker から、sandbox 外の client を
+  `[[direct]]` で解決する。CI で unprivileged user namespace を作れない
+  場合は `tests/systemd/proc_exe_sandbox.sh` を手動で実行する。
 
 ### negative
 
@@ -319,6 +348,7 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
   `~/.local/share/pass-secret-broker/<app>` にするか
 - Thunar / GVfs の実際の caller (`thunar` / `gvfsd`) と exe path
 - Chromium / agy など unsandboxed app の扱い
-- `[[direct]]` exe allow の threat model (同一 UID の exec 偽装)
+- `[[direct]]` exe allow の threat model (同一 UID の exec / argv[0] 偽装)
+- cmdline fallback の実装と 0.1.1 のリリース
 - 旧共有 store の entry 削除のタイミングと手順
 - `[nekono]` package の source pin と Cargo.lock の扱い
