@@ -274,6 +274,9 @@
   - `plain` と `dh-ietf1024-sha256-aes128-cbc-pkcs7` を実装する。
   - session の sender 確認を復号・暗号化より前に置く。
   - DH public key は 128 bytes、IV は 16 bytes に限定する。
+  - provider から見た sender は broker の unique name である。同じ app の
+    複数プロセスは同じ session 空間を共有する (store も同じ)。異なる app は
+    別 provider / 別 socket で、session path を共有しない。
 - Reason: libsecret / keytar の動作に必要な範囲を満たしつつ、外部 provider で
   見つかった「復号してから session を確認する」「IV 長で panic する」を
   繰り返さない。Prompt / Lock は初期実装の範囲外として明示する。

@@ -270,8 +270,8 @@ store root の directory fd を起点にした `openat` 系で行う。
 - Lock / Unlock は no-op。`Locked` は常に `false`。`Lock` は空配列と `/`、
   `Unlock` は渡された object と `/` を返す。
 - `SearchItems` の attributes が空の場合は全 item を返す。
-- `GetSecrets` は存在する item だけを map に含める。session が不正なら
-  `NoSession`。
+- `GetSecrets` は指定された item を map に含める。存在しない item は
+  `NoSuchObject`。session が不正なら `NoSession`。
 - `CreateItem` の `replace=true` は attributes が一致する最初の item を
   更新する。見つからなければ新規作成する。
 - `CreateCollection` で alias が既存 collection を指す場合は、その
@@ -299,8 +299,10 @@ store root の directory fd を起点にした `openat` 系で行う。
   - CBC + PKCS7。認証 tag は Secret Service の仕様に合わせて持たない。
 - session 作成者の D-Bus 接続が消えたら `NameOwnerChanged` で session object
   を削除する。
-- session path は provider 内で一意。同じ provider に複数の app プロセスが
-  接続しても、store は同じ app のものなので分離対象外とする。
+- session path は provider 内で一意。provider から見た sender は broker の
+  unique name なので、同じ app の複数プロセスは区別しない。store は同じ app の
+  ものなので分離対象外とする。異なる app は別 provider / 別 socket であり、
+  session path を相互に使えない。
 
 ### 6.8 GPG
 
@@ -469,12 +471,13 @@ rollback は旧 `pass-secret-service.service` を session bus の owner に
 - metadata の round-trip / atomic write / corrupt / missing / orphan
 - `Default` collection の初期化
 - session の plain / DH、IV 長、pubkey 長、sender 不一致
-- GPG recipient validation / timeout / 平文 zeroize
+- GPG recipient validation / timeout / 平文 zeroize（unit と fake gpg）
 - file mode 0600 / dir 0700
 - startup で invalid entry を skip して panic しない
 
 ### integration
 
+- テストは fake `gpg` を使う。実 GPG 鍵との結合は各環境で別途確認する。
 - broker 経由の 2 app で、A の `SearchItems` が A の item だけを返す
 - B の item path に対する `GetSecret` が A から拒否される
 - `CreateCollection` の label に `../`、absolute、invalid 文字を入れて
@@ -488,7 +491,7 @@ rollback は旧 `pass-secret-service.service` を session bus の owner に
 
 ### regression (external review から移植)
 
-`.tmp/audit/20261128-pass-secret-service/tests/` の 7 件を、internal
+external provider のレビューで作った 7 件の再現ケースを、internal
 provider の API に合わせて移植する。外部 provider の commit
 `fcc40ad` で fail したケースを、internal provider では pass させる。
 

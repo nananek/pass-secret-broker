@@ -9,14 +9,14 @@ item も読めます。
 
 `pass-secret-broker` が session bus の `org.freedesktop.secrets` を所有し、
 呼び出し元の `xdg-dbus-proxy` PID から app を特定して、app 専用の
-`pass-secret-service` (private bus + 専用 store) に転送します。
+internal provider (private bus + 専用 store) に転送します。
 アプリの session bus は既存の `xdg-dbus-proxy` のままなので、
 Notifications / portal / fcitx は壊しません。
 
-**Status: 初期実装 (MVP) です。** broker の転送、caller の照合、provider の
-起動・再起動、store 分離の配線まで実装済みです。実運用の
-`pass-secret-service` を使った結合確認は、このリポジトリの CI では
-行っていません (テストは同じ D-Bus API を話す fake provider を使います)。
+**Status: 初期実装 (MVP) です。** broker の転送、caller の照合、
+provider の起動・再起動、internal provider の store / GPG / Secret Service
+まで実装済みです。外部 `pass-secret-service` は使いません。
+GPG の実鍵を使う結合確認は各環境で行う必要があります。
 
 ## 構成
 
@@ -30,8 +30,8 @@ app (bwrap)
               └─ pass-secret-broker (session bus の name owner)
                     ├─ caller PID + starttime → app ID (registry)
                     ├─ policy (fail-closed)
-                    └─ app 専用 pass-secret-service (private bus)
-                          └─ ~/.password-store/secret-service/<app>
+                    └─ app 専用 internal provider (private bus)
+                          └─ ~/.password-store/secret-service/<app>/
 ```
 
 - broker は session bus の `org.freedesktop.secrets` を **置き換えずに所有** します。
@@ -41,9 +41,11 @@ app (bwrap)
   `<starttime> <app-id>` と照合します。
 - registry に無い caller は `[[direct]]` の exe allowlist だけを参照し、
   それも無ければ `AccessDenied` です。共有 store への fallback はありません。
-- provider は app ごとに private `dbus-daemon` + `pass-secret-service` を
-  起動し、store も app ごとに分けます。broker は item を attribute で
+- provider は app ごとに private `dbus-daemon` + `pass-secret-broker provider`
+  を起動し、store も app ごとに分けます。broker は item を attribute で
   filter しません。分離の境界は store です。
+- provider の store は `<store>/<collection>/<item>.gpg` と
+  `metadata.json`。label は表示名で、collection/item の ID には使いません。
 
 設計の詳細は [docs/design.md](docs/design.md)、決定事項は
 [docs/decisions.md](docs/decisions.md)、移行対象は
@@ -51,7 +53,9 @@ app (bwrap)
 
 ## build / test
 
-Rust 1.90 と D-Bus が必要です。再現性のため、build と test は rootless Docker で実行する Makefile を同梱しています。
+Rust 1.90 と D-Bus が必要です。実運用では `gpg` と `gpg-agent` も必要です。
+テストは一時 store と test 用の fake `gpg` を使うため、CI に GPG 鍵は不要です。
+再現性のため、build と test は rootless Docker で実行する Makefile を同梱しています。
 
 ```sh
 make build       # release binary (Docker)
@@ -81,6 +85,9 @@ cargo test --features test-support
 - broker の name 二重所有が失敗する
 - provider-run の SIGTERM 後 socket cleanup
 - systemd unit の権限分離と `RuntimeDirectoryPreserve`
+- store の ID / metadata / 絶対 path / `..` / symlink / 0600
+- internal provider の 2 app 分離、collection label の path traversal 拒否
+- internal provider の item 作成・取得（テスト用 gpg を使用）
 
 ## 使い方
 
@@ -163,7 +170,15 @@ user namespace を作り、PAM / setuid の子プロセスを壊すためです�
 provider は gpg のため `~/.gnupg` と `%t/gnupg` だけ read-write にし、
 `gpg-agent.socket` を要求します。
 
-各 app の store は `~/.password-store/secret-service/<app>/` です。
+各 app の store は `~/.password-store/secret-service/<app>/` で、中は次の形です。
+
+```text
+<app>/
+  metadata.json
+  .gpg-id
+  Default/<item-id>.gpg
+```
+
 provider の home は原則 read-only (gpg 用の `~/.gnupg` を除く) なので、**provider を起動する前に store を作ってください**。`.gpg-id` は root の `.gpg-id` をコピーします。
 
 ```sh
@@ -182,6 +197,11 @@ pass show secret-service/Default/<entry>
 
 GPG 復号は YubiKey で承認します。各 app の新 store に再入力し、確認後に
 旧 `Default/` の entry を手動で削除します。broker は旧 store を変更しません。
+
+外部 `pass-secret-service` を `-d ~/.password-store/secret-service/<app>` で
+使っていた期間の store は `<app>/secret-service/<collection>` にあります。
+internal provider はこの二重の `secret-service` を引き継がないため、必要な
+entry は `pass show` で取り出して再入力します。
 
 ## rollback
 
@@ -214,21 +234,25 @@ docs/design.md の非目的に合わせ、守らないものは次のとおり�
 - root / kernel / gpg-agent の侵害、GPG 鍵そのもの。
 - provider のメモリ上の secret。
 - app が自分の store 内で行うこと (同じ app の複数プロセスは同居)。
+- metadata (label / attributes) の秘匿。secret 本体だけを GPG で暗号化する。
 
 ## 制限
 
-- Secret Service の完全実装ではありません。method call / reply / error /
-  signal を raw body のまま透過転送します。Prompt / Session の object path は
-  provider のものをそのまま使います。
+- Secret Service の完全実装ではありません。Prompt / Lock の対話 UI は
+  実装せず、prompt は常に `/` を返します。Session は実装しています。
+- method call / reply / error / signal は broker が raw body のまま透過転送します。
 - provider の signal は、その app の method call を一度でも出した caller に
   だけ unicast します。broker 再起動直後など、まだ call していない app への
   signal は届きません。
-- file descriptor を伴う message は転送時に複製しますが、実運用の
-  pass-secret-service との組み合わせは未検証です。
+- file descriptor を伴う message は転送時に複製します。
+- access notification (`--notify-on-access`) と `last-accessor` は
+  internal provider にはありません。broker の接続が 1 つで、provider から
+  元の app プロセスを特定できないためです。
 - `[[direct]]` は同一 UID の exe 偽装に弱いです (threat model 外)。
   sandbox 内の app は registry 付き proxy 経由なので影響を受けません。
 
 ## License
 
-MIT とする。`pass-secret-service` (GPL-3.0-or-later) は D-Bus 越しに別プロセスとして
-呼び出すだけで、リンクも同梱もしません。
+MIT とする。internal provider は RustCrypto / serde / zeroize など
+permissive license の依存だけを使う。GPL の `pass-secret-service` は
+runtime dependency から外した。
