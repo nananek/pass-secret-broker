@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use pass_secret_broker::procfs::ExeSource;
 use tempfile::TempDir;
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -313,6 +314,64 @@ fn pids_with_cmdline(needle: &str) -> Vec<u32> {
     pids
 }
 
+struct ProcHelper {
+    child: Child,
+}
+
+impl ProcHelper {
+    fn spawn(mode: &str, arg0: &str) -> Self {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_psb-proc-helper"));
+        cmd.arg0(arg0)
+            .arg(mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd.spawn().expect("spawn psb-proc-helper");
+        let stdout = child.stdout.take().expect("helper stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read helper ready");
+        assert_eq!(line.trim(), "ready", "helper did not become ready");
+        Self { child }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+impl Drop for ProcHelper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn procfs_uses_cmdline_when_exe_is_unreadable() {
+    let argv0 = "/usr/lib/pass-secret-broker-test-fallback";
+    let helper = ProcHelper::spawn("nondumpable", argv0);
+    let (path, source) = pass_secret_broker::procfs::executable_path_checked(helper.pid())
+        .expect("resolve nondumpable helper");
+    assert_eq!(source, ExeSource::Cmdline);
+    assert_eq!(path, PathBuf::from(argv0));
+}
+
+#[test]
+fn procfs_prefers_exe_over_a_spoofed_argv0() {
+    let argv0 = "/usr/lib/pass-secret-broker-test-spoof";
+    let helper = ProcHelper::spawn("dumpable", argv0);
+    let (path, source) = pass_secret_broker::procfs::executable_path_checked(helper.pid())
+        .expect("resolve dumpable helper");
+    assert_eq!(source, ExeSource::Exe);
+    assert_eq!(
+        path,
+        fs::canonicalize(env!("CARGO_BIN_EXE_psb-proc-helper")).unwrap()
+    );
+    assert_ne!(path, PathBuf::from(argv0));
+}
+
 fn temp_runtime() -> (TempDir, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let runtime = tmp.path().join("run");
@@ -509,6 +568,55 @@ fn direct_exe_allowlist_maps_unsandboxed_app() {
     let env = TestEnv::new(&build_config(&["direct"], &extra, None));
     let out = env.client(&["--app", "direct", "echo", "--text", "hi"]);
     assert_eq!(out.trim(), "OK direct:hi", "{}", env.log());
+}
+
+#[test]
+fn direct_allowlist_uses_cmdline_when_exe_is_unreadable() {
+    let client = fs::canonicalize(client_bin()).unwrap();
+    let extra = format!(
+        "[[direct]]\nexe = \"{}\"\napp = \"direct\"\n",
+        client.display()
+    );
+    let env = TestEnv::new(&build_config(&["direct"], &extra, None));
+
+    let mut cmd = env.command();
+    use std::os::unix::process::CommandExt;
+    cmd.arg0(client.to_str().unwrap());
+    cmd.args(["--app", "direct", "--nondumpable", "echo", "--text", "hi"]);
+    let out = run_with_timeout(cmd, CLIENT_TIMEOUT);
+    assert!(
+        out.status.success(),
+        "client failed: {:?}\nstdout:\n{}\nstderr:\n{}\nbroker:\n{}",
+        out.status,
+        out.to_stdout(),
+        out.to_stderr(),
+        env.log()
+    );
+    assert_eq!(out.to_stdout().trim(), "OK direct:hi", "{}", env.log());
+    assert!(
+        env.log().contains("cmdline fallback"),
+        "broker did not record the cmdline fallback:\n{}",
+        env.log()
+    );
+}
+
+#[test]
+fn direct_allowlist_does_not_use_cmdline_when_exe_is_readable() {
+    let spoof = "/usr/lib/pass-secret-broker-test-spoof";
+    let extra = format!("[[direct]]\nexe = \"{spoof}\"\napp = \"direct\"\n");
+    let env = TestEnv::new(&build_config(&["direct"], &extra, None));
+
+    let mut cmd = env.command();
+    use std::os::unix::process::CommandExt;
+    cmd.arg0(spoof);
+    cmd.args(["--app", "direct", "echo", "--text", "hi"]);
+    let out = run_with_timeout(cmd, CLIENT_TIMEOUT);
+    let stdout = out.to_stdout();
+    assert!(
+        stdout.contains("AccessDenied"),
+        "a readable exe must not fall back to argv[0]: {stdout}\nbroker:\n{}",
+        env.log()
+    );
 }
 
 #[test]
@@ -815,6 +923,7 @@ fn systemd_units_drop_privileges_and_preserve_the_runtime_dir() {
         for required in [
             "CapabilityBoundingSet=\n",
             "NoNewPrivileges=yes",
+            "PrivateTmp=yes",
             "ProtectSystem=strict",
             "ProtectHome=read-only",
             "RestrictAddressFamilies=AF_UNIX",

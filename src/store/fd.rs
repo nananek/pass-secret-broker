@@ -61,7 +61,9 @@ pub fn open_file_at(
         libc::openat(
             parent,
             name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            // A FIFO or device in the store must not block the provider in
+            // open(2). Callers fstat and reject non-regular files before read.
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             mode,
         )
     };

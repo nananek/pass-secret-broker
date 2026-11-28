@@ -1,6 +1,6 @@
 [package]
 name = "pass-secret-broker"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
@@ -23,6 +23,11 @@ required-features = ["test-support"]
 [[bin]]
 name = "psb-test-provider"
 path = "tests/support/psb-test-provider.rs"
+required-features = ["test-support"]
+
+[[bin]]
+name = "psb-proc-helper"
+path = "tests/support/psb-proc-helper.rs"
 required-features = ["test-support"]
 
 [dependencies]

@@ -300,3 +300,62 @@
   GPG の timeout も無かった。secret の保存は atomic にし、入力は argv で
   固定する。
 - Limitation: gpg-agent / pinentry の待ち時間は timeout の範囲内で許容する。
+
+## ADR-022: `[[direct]]` の exe 解決に cmdline fallback を使う
+
+- Status: accepted
+- Context:
+  - broker の vendor unit は `PrivateTmp=yes` / `ProtectSystem=strict` /
+    `ProtectHome=read-only` / `PrivateDevices=yes` / `ReadWritePaths=...` を持つ。
+    systemd の user manager は、mount namespace を作る sandbox を非特権で
+    実現するために user namespace も作る。
+  - その sandbox 内の broker から sandbox 外のプロセスの
+    `/proc/<pid>/exe` を readlink すると EACCES になる。Thunar / gvfsd-smb
+    の `[[direct]]` 解決が失敗し、Secret Service が deny される。
+  - `/proc/<pid>/cmdline` は同じ条件でも読める。gvfsd-smb の argv[0] は
+    `/usr/lib/gvfsd-smb` で、設定した exe と一致する。
+  - `CapabilityBoundingSet=` は、この user namespace 内の CAP_SETPCAP に
+    依存している。mount namespace を作る directive をすべて外すと
+    user namespace も作られず、218/CAPABILITIES で起動できない。
+- Decision:
+  - `/proc/<pid>/exe` が EACCES のときだけ、`/proc/<pid>/cmdline` の
+    argv[0] を exe とみなして `[[direct]]` を照合する。exe が読めた場合や、
+    EACCES 以外の error では cmdline を使わない。
+  - argv[0] は最初の NUL までを読み、絶対パスのみ受け付ける。空、
+    相対パス、非 UTF-8、NUL 終端の無い entry、4096 bytes を超える entry は
+    拒否する。読み取り自体も上限を設ける。
+  - 読み取りの前後で `/proc/<pid>/stat` の starttime を比較し、
+    PID 再利用を検出したら拒否する。
+  - `/proc/<pid>/status` の effective UID が broker の effective UID と
+    一致することを、exe / cmdline の読み取り前に確認する。`cmdline` は別
+    UID のプロセスでも読めるため、この確認を省略しない。
+- Limitation:
+  - argv[0] は同一 UID のプロセスが自由に設定できる。ADR-009 と同じく
+    threat model 外とする。exe の照合でも同一 UID は同じ exe を exec
+    できるため、強度は大きく変わらない。
+  - starttime は execve では変わらない。前後の比較は PID 再利用だけを
+    検出し、exec との race は防がない。同一 UID 前提で許容する。
+- Consequences:
+  - vendor unit の hardening を維持したまま `[[direct]]` が動く。
+  - ansible の `/etc/systemd/user/pass-secret-broker.service` override を
+    削除し、vendor unit を enable するだけにできる。
+  - cmdline の parse と sandbox 越しの解決にテストが必要になる。
+  - vendor unit のコメントに、cmdline fallback と argv[0] 偽装の制限を
+    書く。
+- Verification:
+  - systemd user manager で、`CapabilityBoundingSet=` だけの unit は
+    218/CAPABILITIES で起動せず、`PrivateTmp=yes` を加えると起動することを
+    確認した。`PrivateUsers=yes` だけでも `/proc/<pid>/exe` は EACCES になり、
+    cmdline は読める。
+  - `tests/systemd/proc_exe_sandbox.sh` で同じ条件を再現できる。
+  - `PR_SET_DUMPABLE=0` にしたプロセスでも exe は EACCES、cmdline は
+    読める。この性質を integration test で使う。
+- Rejected:
+  - vendor unit を緩める: broker の filesystem sandbox を失う。broker は
+    sandbox の内外から届く D-Bus message を parse するため、hardening を
+    維持する価値がある。
+  - `/etc` の full unit override を続ける: vendor unit との二重管理が残り、
+    directive が増えるたびに同じ不整合を起こす。
+  - exe を読む別プロセスを sandbox の外に置く: 同じ exe であることは
+    確認できるが、broker とそのプロセスの間の IPC と unit が増える。
+    同一 UID を threat model 外にする現状では、cmdline fallback で足りる。
