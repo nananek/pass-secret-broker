@@ -13,7 +13,7 @@ item も読めます。
 アプリの session bus は既存の `xdg-dbus-proxy` のままなので、
 Notifications / portal / fcitx は壊しません。
 
-**Status: 初期実装 (MVP)。** broker の転送、caller の照合、provider の
+**Status: 初期実装 (MVP) です。** broker の転送、caller の照合、provider の
 起動・再起動、store 分離の配線まで実装済みです。実運用の
 `pass-secret-service` を使った結合確認は、このリポジトリの CI では
 行っていません (テストは同じ D-Bus API を話す fake provider を使います)。
@@ -51,8 +51,7 @@ app (bwrap)
 
 ## build / test
 
-Rust 1.90 と D-Bus が必要です。再現性のため、build と test は rootless
-Docker で実行する Makefile を同梱しています。
+Rust 1.90 と D-Bus が必要です。再現性のため、build と test は rootless Docker で実行する Makefile を同梱しています。
 
 ```sh
 make build       # release binary (Docker)
@@ -69,7 +68,7 @@ Debian mirror への network access が必要です。手元に Rust と `dbus-d
 cargo test --features test-support
 ```
 
-テストの範囲:
+テストの範囲は次のとおりである。
 
 - registry の parse / stale starttime / symlink / 過大 entry / 0600
 - app ID の path traversal 拒否、config の typo 拒否
@@ -109,7 +108,7 @@ app = "thunar"
 `[apps.<id>]` に無い app は deny です。app ID は
 `[A-Za-z0-9._-]` のみ、先頭は英数字、`..` を含められません。
 
-provider の起動方法を変える場合:
+provider の起動方法を変える場合は次のとおりである。
 
 ```toml
 [provider]
@@ -154,12 +153,18 @@ provider は broker が必要になったときに
 provider は broker に `BindsTo` しているため、broker が止まると一緒に止まります。
 
 unit は capability をすべて落とし、`AF_UNIX` 以外の socket を禁止し、
-home を read-only にしています。broker の runtime dir は
+home を原則 read-only にしています。broker の runtime dir は
 `RuntimeDirectoryPreserve=yes` で broker 再起動後も registry を残します。
 
+systemd-user unit では `ProtectKernelTunables=` / `ProtectKernelModules=` /
+`ProtectKernelLogs=` / `ProtectControlGroups=` / `ProtectClock=` /
+`ProtectHostname=` を使いません。これらは非特権の `systemd --user` で
+user namespace を作り、PAM / setuid の子プロセスを壊すためです。
+provider は gpg のため `~/.gnupg` と `%t/gnupg` だけ read-write にし、
+`gpg-agent.socket` を要求します。
+
 各 app の store は `~/.password-store/secret-service/<app>/` です。
-provider の home は read-only なので、**provider を起動する前に store を
-作ってください**。`.gpg-id` は root の `.gpg-id` をコピーします。
+provider の home は原則 read-only (gpg 用の `~/.gnupg` を除く) なので、**provider を起動する前に store を作ってください**。`.gpg-id` は root の `.gpg-id` をコピーします。
 
 ```sh
 install -d -m 0700 ~/.password-store/secret-service/joplin
@@ -202,7 +207,7 @@ systemctl --user enable --now pass-secret-service.service
 - provider 起動失敗・停止時は deny。共有 store に fallback しない。
 - broker は name を他 connection に譲らず、既存 owner から奪わない。
 
-守らない (docs/design.md の非目的):
+docs/design.md の非目的に合わせ、守らないものは次のとおりである。
 
 - 同一 UID の unsandboxed プロセス。pass store / registry / config を
   読める時点で別の脅威として扱う。
@@ -225,5 +230,5 @@ systemctl --user enable --now pass-secret-service.service
 
 ## License
 
-MIT。`pass-secret-service` (GPL-3.0-or-later) は D-Bus 越しに別プロセスとして
+MIT とする。`pass-secret-service` (GPL-3.0-or-later) は D-Bus 越しに別プロセスとして
 呼び出すだけで、リンクも同梱もしません。

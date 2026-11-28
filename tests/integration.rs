@@ -563,8 +563,27 @@ fn systemd_units_drop_privileges_and_preserve_the_runtime_dir() {
                 "{name}.service is missing {required:?}"
             );
         }
+        // A non-privileged user unit must not create a user namespace:
+        // these six directives break PAM/setuid children.
+        for forbidden in [
+            "ProtectKernelTunables=",
+            "ProtectKernelModules=",
+            "ProtectKernelLogs=",
+            "ProtectControlGroups=",
+            "ProtectClock=",
+            "ProtectHostname=",
+        ] {
+            assert!(
+                !unit.contains(forbidden),
+                "{name}.service must not use {forbidden}"
+            );
+        }
     }
     assert!(provider.contains("BindsTo=pass-secret-broker.service"));
+    assert!(
+        provider.contains("Wants=gpg-agent.socket"),
+        "provider must require the host gpg-agent socket"
+    );
     assert!(broker.contains("PrivateDevices=yes"));
     assert!(
         provider.contains("ReadWritePaths=-%h/.password-store/secret-service/%i"),
@@ -573,6 +592,14 @@ fn systemd_units_drop_privileges_and_preserve_the_runtime_dir() {
     assert!(
         !provider.contains("ReadWritePaths=-%h/.password-store/secret-service\n"),
         "provider must not make the shared secret-service tree writable"
+    );
+    assert!(
+        provider.contains("ReadWritePaths=%h/.gnupg"),
+        "provider must allow gpg trustdb writes"
+    );
+    assert!(
+        provider.contains("ReadWritePaths=%t/gnupg"),
+        "provider must reach the gpg-agent socket"
     );
 }
 
