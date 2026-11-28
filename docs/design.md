@@ -108,19 +108,27 @@ broker は D-Bus の sender unique name から
 - 未知の caller / provider 起動失敗 / 転送失敗はすべて D-Bus error として
   caller に返す。共有 store への fallback はせず、fail-closed とする。
 
-### 5.1 zbus で確認する点
+### 5.1 zbus での raw forwarding (実装済み)
 
-Rust の `zbus` 6.5 は `MessageStream` で raw `Message` を読める。
-実装前に以下の spike で API を確定する。
+Rust の `zbus` 6.5 は `MessageStream` で raw `Message` を読み、
+`Message::body().data()` から body の bytes と FD を取り出せる。
+`MessageBuilder::build_raw_body` にその bytes と signature を渡すことで、
+body を deserialize せずに別 bus へ転送できる。実装では次を確認した。
 
-1. test bus name を所有する。
-2. 受けた method call の body を、signature を保ったまま別 bus の
-   `org.freedesktop.secrets` に送る。
-3. reply の serial を元の caller に返す。
-4. `SearchItems` / `GetSecrets` を実際の pass-secret-service 相手に往復する。
+1. session bus で `org.freedesktop.secrets` を所有する。
+2. 受けた method call の body bytes / signature / FD を、そのまま
+   private bus の `org.freedesktop.secrets` に送る。
+3. provider の method return / error を、元の caller の serial への reply として返す。
+4. dict (`a{ss}`, `a{sv}`), object path 配列, byte 配列を往復する。
 
-zbus の `Message` / `MessageBuilder` で任意 body の再構築が難しい場合は、
-C/GDBus の `g_dbus_connection_add_filter` に切り替える。Go には戻さない。理由は ADR-003 にある。
+実装上の注意:
+
+- provider bus への送信は broker が serial を明示する。zbus 自身も
+  Hello / AddMatch で同じ connection の serial を使うため、broker は
+  `0x8000_0000` 以降の serial を使い、衝突を実質的に避ける (ADR-012)。
+- FD は `Fd::try_to_owned` で複製してから `build_raw_body` に渡す。
+- body を deserialize しないため、未知の signature も透過する。
+- C/GDBus への fallback は不要だった。Go には戻さない (ADR-003)。
 
 ## 6. provider
 
@@ -133,19 +141,33 @@ app ごとに `pass-secret-service` を 1 つ起動する。
 - provider の `org.freedesktop.secrets` は private bus 上だけ。
   session bus には出さない。
 
-systemd-user template を想定する。
+systemd-user template は次の形で実装した (`contrib/systemd/`)。
 
 ```
 pass-secret-provider@.service
-  ExecStartPre: private dbus-daemon を fixed socket で起動
-  ExecStart:     pass-secret-service -d %h/.password-store/secret-service/%i
-  Environment:   DBUS_SESSION_BUS_ADDRESS=unix:path=%t/pass-secret-broker/%i.bus
-  BindPaths:     app store と ~/.gnupg だけ
+  ExecStart: /usr/bin/pass-secret-broker provider-run --app %i -- \
+             /usr/bin/pass-secret-service --notify-on-access \
+             -d %h/.password-store/secret-service/%i
 ```
 
-private bus の起動・停止方法、`%i` の escaping、`dbus-daemon` の
-lifecycle は実装時に確定する。broker は socket が無ければ
-`systemctl --user start pass-secret-provider@<app>.service` を呼ぶ。
+`provider-run` が `$XDG_RUNTIME_DIR/pass-secret-broker/%i.bus` に
+`dbus-daemon` を起動し、`DBUS_SESSION_BUS_ADDRESS` を設定して
+`pass-secret-service` を supervise する。SIGTERM / SIGINT や
+provider の終了時には daemon と socket を片付ける。
+
+broker は socket が無ければ config の `provider.start_command`
+(既定: `systemctl --user start pass-secret-provider@<app>.service`) を実行し、
+socket と `org.freedesktop.secrets` の name owner が現れるまで待つ。
+起動コマンドが 2 秒以内に終了しない場合は supervise 型とみなす
+(テストや開発では `provider-run --die-with-parent` を使う)。
+provider が途中で停止した場合は、次の call で再接続・再起動を 1 回試みる。
+
+unit は `CapabilityBoundingSet=` で capability を落とし、
+`RestrictAddressFamilies=AF_UNIX` で network socket を禁止する。
+provider の home は read-only で、書き込めるのは自 app の store だけである。
+`RuntimeDirectoryPreserve=yes` により、provider の停止や broker の再起動で
+共有 runtime dir (registry と他 app の socket) を消さない。provider は
+broker に `BindsTo` し、broker 停止時に残らないようにする。
 
 ### 6.2 store
 
@@ -159,23 +181,39 @@ lifecycle は実装時に確定する。broker は socket が無ければ
 
 ## 7. policy / config
 
-broker は app ID の allowlist を持つ。
+broker は app ID の allowlist を持つ。実際の config:
 
-```
-~/.config/pass-secret-broker/apps.toml
-  [apps.joplin]
-  store = "~/.password-store/secret-service/joplin"
-  [apps.geary]
-  ...
+```toml
+# ~/.config/pass-secret-broker/apps.toml
+[apps.joplin]
 
-  # sandbox 外の desktop app は exe で明示 map する
-  [[direct]]
-  exe = "/usr/bin/thunar"
-  app = "thunar"
-  [[direct]]
-  exe = "/usr/lib/gvfsd"   # 実際の path は環境で確認
-  app = "thunar"
+[apps.geary]
+
+# sandbox 外の desktop app は exe で明示 map する
+[apps.thunar]
+
+[[direct]]
+exe = "/usr/bin/thunar"
+app = "thunar"
+
+[[direct]]
+exe = "/usr/lib/gvfsd"
+app = "thunar"
+
+[provider]
+# 省略時: ["systemctl", "--user", "start", "pass-secret-provider@{app}.service"]
+start_command = ["systemctl", "--user", "start", "pass-secret-provider@{app}.service"]
+ready_timeout_ms = 10000
+
+[limits]
+max_pending_replies = 1024
+reply_timeout_ms = 120000
+max_concurrent_calls = 128
 ```
+
+`store` は broker からは参照しない (provider unit が所有する) ため省略できる。
+config は `deny_unknown_fields` で typo を拒否する。
+`[[direct]]` の `exe` は絶対 path で、読み込み時に可能なら canonicalize する。
 
 - config に無い app ID は deny。
 - registry 付きの sender は registry を優先し、registry が無い場合だけ
@@ -255,6 +293,10 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 - `pass-secret-service --notify-on-access` を provider でも有効にする。
 - `pass-secret-service last-accessor` で item の最終 accessor を確認できる。
 - broker の log に app ID / caller PID / method を出す (secret は出さない)。
+- broker は name を他 connection に譲らず (`ALLOW_REPLACEMENT` なし)、
+  既存 owner から奪わない (`REPLACE_EXISTING` なし、`DO_NOT_QUEUE`)。
+- provider の signal は、その app に解決された caller の unique name にだけ
+  unicast する。broadcast しない (ADR-014)。
 
 ## 11. 失敗時の挙動
 
@@ -286,27 +328,32 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 
 ## 13. テスト計画
 
-### unit
+### unit (実装済み)
 
-- registry の parse / stale / PID 再利用
-- app ID → provider / store の解決
-- unknown caller の deny
+- registry の parse / stale / PID 再利用 / symlink / 過大 entry / 0600
+- app ID の validation (path traversal 拒否)
+- direct exe rule の完全一致
+- raw message の body / signature / FD の再構築
 - D-Bus error の mapping
 
-### integration
+### integration (実装済み / fake provider)
 
-- xdg-dbus-proxy 経由の 2 app で、A の `SearchItems` が A の item だけを返す
-- B の item path に対する `GetSecrets` が A から拒否される
-- keytar の set/get (`mytest`) が Joplin で通る
-- Geary の IMAP password が Geary store に入る
-- Joplin のリンククリック (portal OpenURI) と通知が動く
+実運用の `pass-secret-service` はテストの依存にしていない。同じ D-Bus API を
+話す fake provider で、broker の転送と分離を検証する。
+
+- 2 app で、A の `SearchItems` が A の item だけを返す
+- B の item path に対する `GetSecret` が A の provider で `UnknownObject` になる
+- dict / object path / byte array / variant の往復
+- signal が同じ app の caller にだけ届く
 - broker / provider 再起動後の再試行
-- `secret-tool` で store を直接覗けないこと
+- `provider-run` の SIGTERM 後 socket cleanup
+- broker の name 二重所有が失敗する
 
-### negative
+### negative (実装済み)
 
 - registry 無しの client が deny される
-- 古い registry entry が無視される
+- 古い registry entry / symlink entry が無視・拒否される
+- config に無い app が deny される
 - provider が停止している時に共有 store へ fallback しない
 
 ## 14. 未解決事項

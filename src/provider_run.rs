@@ -1,0 +1,245 @@
+use std::{
+    os::unix::fs::{FileTypeExt, PermissionsExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use tokio::{
+    net::UnixStream,
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
+use tracing::{debug, info, warn};
+
+use crate::{paths::Paths, validate_app_id, Error, Result};
+
+const BUS_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Starts a private dbus-daemon and a provider command, then supervises both.
+///
+/// This is the `ExecStart` of `pass-secret-provider@.service`. It deliberately
+/// does not use shell expansion: the app id is validated and `command` is an
+/// argv vector.
+pub async fn run(
+    app: String,
+    socket: Option<PathBuf>,
+    command: Vec<String>,
+    die_with_parent: bool,
+) -> Result<i32> {
+    validate_app_id(&app)?;
+    if die_with_parent {
+        install_parent_death_signal()?;
+    }
+    if command.is_empty() {
+        return Err(Error::Config(
+            "provider-run requires a command after '--'".into(),
+        ));
+    }
+
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| Error::Internal(format!("cannot install SIGTERM handler: {e}")))?;
+    let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(|e| Error::Internal(format!("cannot install SIGINT handler: {e}")))?;
+
+    let paths = Paths::from_env()?;
+    paths.ensure_runtime()?;
+    let socket = socket.unwrap_or_else(|| paths.socket_path(&app));
+    if socket.as_os_str().len() > 100 {
+        return Err(Error::Config(format!(
+            "private bus socket path is too long for D-Bus: {}",
+            socket.display()
+        )));
+    }
+
+    remove_stale_socket(&socket).await?;
+
+    let config_path = paths.bus_config_path(&app);
+    write_bus_config(&config_path, &socket)?;
+
+    let mut daemon = Command::new("dbus-daemon")
+        .arg("--config-file")
+        .arg(&config_path)
+        .arg("--nofork")
+        .arg("--nopidfile")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .map_err(|e| Error::Provider(format!("cannot start dbus-daemon: {e}")))?;
+
+    if let Err(e) = wait_for_bus(&socket, &mut daemon).await {
+        let _ = daemon.kill().await;
+        cleanup(&socket, &config_path);
+        return Err(e);
+    }
+    info!("private bus for '{app}' is ready at {}", socket.display());
+
+    let address = format!("unix:path={}", socket.display());
+    let mut child = match Command::new(&command[0])
+        .args(&command[1..])
+        .env("DBUS_SESSION_BUS_ADDRESS", &address)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            let _ = daemon.kill().await;
+            cleanup(&socket, &config_path);
+            return Err(Error::Provider(format!(
+                "cannot start provider command {}: {e}",
+                command[0]
+            )));
+        }
+    };
+
+    let code = tokio::select! {
+        status = child.wait() => {
+            let status = status?;
+            debug!("provider command exited with {status}");
+            let _ = daemon.kill().await;
+            status.code().unwrap_or(1)
+        }
+        status = daemon.wait() => {
+            let status = status?;
+            warn!("private bus daemon exited unexpectedly with {status}");
+            let _ = child.kill().await;
+            1
+        }
+        _ = sigterm.recv() => {
+            warn!("SIGTERM received; stopping provider for '{app}'");
+            let _ = child.kill().await;
+            let _ = daemon.kill().await;
+            143
+        }
+        _ = sigint.recv() => {
+            warn!("SIGINT received; stopping provider for '{app}'");
+            let _ = child.kill().await;
+            let _ = daemon.kill().await;
+            130
+        }
+    };
+
+    // Reap both children so the supervisor does not leave zombies behind.
+    let _ = timeout(Duration::from_secs(2), daemon.wait()).await;
+    cleanup(&socket, &config_path);
+    Ok(code)
+}
+
+fn install_parent_death_signal() -> Result<()> {
+    // Test/dev deployments start this process from the broker. If the broker
+    // dies, take the private bus and provider down with it. Production uses
+    // systemd, which owns the process lifetime instead.
+    let parent = unsafe { libc::getppid() };
+    if parent == 1 {
+        return Err(Error::Provider(
+            "parent already exited before PR_SET_PDEATHSIG".into(),
+        ));
+    }
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
+        return Err(Error::Provider("cannot install parent-death signal".into()));
+    }
+    // Close the race where the parent died between the first getppid and
+    // prctl: in that case the signal would be delivered to init instead.
+    if unsafe { libc::getppid() } == 1 {
+        return Err(Error::Provider(
+            "parent exited while installing parent-death signal".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn remove_stale_socket(socket: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(socket) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(Error::Provider(format!(
+                    "{} exists and is not a socket",
+                    socket.display()
+                )));
+            }
+            if UnixStream::connect(socket).await.is_ok() {
+                return Err(Error::Provider(format!(
+                    "{} is already in use by a live bus",
+                    socket.display()
+                )));
+            }
+            std::fs::remove_file(socket)?;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_bus_config(path: &Path, socket: &Path) -> Result<()> {
+    let socket = xml_escape(&socket.to_string_lossy());
+    let config = format!(
+        r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={socket}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#
+    );
+    std::fs::write(path, config)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+async fn wait_for_bus(socket: &Path, daemon: &mut Child) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + BUS_READY_TIMEOUT;
+    loop {
+        if let Ok(Some(status)) = daemon.try_wait() {
+            return Err(Error::Provider(format!(
+                "dbus-daemon exited before creating {}: {status}",
+                socket.display()
+            )));
+        }
+        if UnixStream::connect(socket).await.is_ok() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::Provider(format!(
+                "timed out waiting for {}",
+                socket.display()
+            )));
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn cleanup(socket: &Path, config: &Path) {
+    let _ = std::fs::remove_file(socket);
+    let _ = std::fs::remove_file(config);
+}
+
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_xml_metacharacters() {
+        assert_eq!(
+            xml_escape("/run/a&b/<c>/\"d\""),
+            "/run/a&amp;b/&lt;c&gt;/&quot;d&quot;"
+        );
+    }
+}

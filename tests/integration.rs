@@ -1,0 +1,637 @@
+#![cfg(feature = "test-support")]
+
+//! End-to-end tests. Each test gets its own session bus, runtime dir, broker
+//! and providers, so tests can run in parallel.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read},
+    os::unix::fs::PermissionsExt,
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+use tempfile::TempDir;
+
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(15);
+
+static UNIQUE: AtomicU64 = AtomicU64::new(0);
+
+fn broker_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_pass-secret-broker")
+}
+
+fn client_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_psb-test-client")
+}
+
+fn provider_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_psb-test-provider")
+}
+
+fn unique_suffix() -> String {
+    format!(
+        "{}{}",
+        std::process::id(),
+        UNIQUE.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn default_start_command() -> String {
+    format!(
+        r#"["{}","provider-run","--die-with-parent","--app","{{app}}","--","{}","--app","{{app}}"]"#,
+        broker_bin(),
+        provider_bin()
+    )
+}
+
+fn build_config(apps: &[&str], extra: &str, start_command: Option<&str>) -> String {
+    let mut config = String::from("[provider]\n");
+    config.push_str(&format!(
+        "start_command = {}\n",
+        start_command
+            .map(str::to_string)
+            .unwrap_or_else(default_start_command)
+    ));
+    config.push_str("ready_timeout_ms = 4000\n\n");
+    for app in apps {
+        config.push_str(&format!("[apps.{app}]\n"));
+    }
+    config.push_str(extra);
+    config
+}
+
+struct TestEnv {
+    _tmp: TempDir,
+    runtime: PathBuf,
+    address: String,
+    bus: Child,
+    broker: Child,
+    broker_log: PathBuf,
+}
+
+impl TestEnv {
+    fn new(config: &str) -> Self {
+        Self::try_new(config).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn try_new(config: &str) -> Result<Self, String> {
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let runtime = tmp.path().join("run");
+        fs::create_dir(&runtime).map_err(|e| e.to_string())?;
+        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
+        let config_path = tmp.path().join("apps.toml");
+        fs::write(&config_path, config).map_err(|e| e.to_string())?;
+
+        let mut bus = Command::new("dbus-daemon")
+            .args(["--session", "--print-address=1", "--nofork"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("cannot start dbus-daemon: {e}"))?;
+        let stdout = bus.stdout.take().ok_or("dbus-daemon has no stdout")?;
+        let mut reader = BufReader::new(stdout);
+        let mut address = String::new();
+        reader
+            .read_line(&mut address)
+            .map_err(|e| format!("cannot read dbus-daemon address: {e}"))?;
+        let address = address.trim().to_string();
+        if address.is_empty() {
+            return Err("dbus-daemon returned an empty address".into());
+        }
+
+        let broker_log = tmp.path().join("broker.log");
+        let log = fs::File::create(&broker_log).map_err(|e| e.to_string())?;
+        let broker = Command::new(broker_bin())
+            .arg("serve")
+            .env("DBUS_SESSION_BUS_ADDRESS", &address)
+            .env("PASS_SECRET_BROKER_RUNTIME_DIR", &runtime)
+            .env("PASS_SECRET_BROKER_CONFIG", &config_path)
+            .env("RUST_LOG", "pass_secret_broker=debug")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .map_err(|e| format!("cannot start broker: {e}"))?;
+
+        let mut env = Self {
+            _tmp: tmp,
+            runtime,
+            address,
+            bus,
+            broker,
+            broker_log,
+        };
+        env.wait_ready()?;
+        Ok(env)
+    }
+
+    fn wait_ready(&mut self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = self.broker.try_wait() {
+                return Err(format!("broker exited early with {status}\n{}", self.log()));
+            }
+            if self.log().contains("owning org.freedesktop.secrets") {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Err(format!("broker did not become ready\n{}", self.log()))
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(&self.broker_log).unwrap_or_default()
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(client_bin());
+        cmd.env("DBUS_SESSION_BUS_ADDRESS", &self.address)
+            .env("PASS_SECRET_BROKER_RUNTIME_DIR", &self.runtime)
+            .env_remove("DBUS_VERBOSE");
+        cmd
+    }
+
+    fn client(&self, args: &[&str]) -> String {
+        let mut cmd = self.command();
+        cmd.args(args);
+        let out = run_with_timeout(cmd, CLIENT_TIMEOUT);
+        if !out.status.success() {
+            panic!(
+                "client {args:?} failed: {:?}\nstdout:\n{}\nstderr:\n{}\nbroker:\n{}",
+                out.status,
+                out.to_stdout(),
+                out.to_stderr(),
+                self.log()
+            );
+        }
+        out.to_stdout()
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = self.broker.kill();
+        let _ = self.broker.wait();
+        let _ = self.bus.kill();
+        let _ = self.bus.wait();
+
+        // provider-run is reparented after the broker dies, and its
+        // --die-with-parent handler stops the rest. Also reap anything that
+        // still mentions this test's runtime dir (for example a provider that
+        // ignored SIGTERM).
+        for sig in [libc::SIGTERM, libc::SIGKILL] {
+            for pid in pids_with_cmdline(&self.runtime.to_string_lossy()) {
+                if pid != std::process::id() {
+                    unsafe {
+                        libc::kill(pid as i32, sig);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+struct TimedOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl TimedOutput {
+    fn to_stdout(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+    fn to_stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> TimedOutput {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot spawn {:?}: {e}", cmd.get_program()));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            if let Some(mut out) = child.stdout.take() {
+                out.read_to_end(&mut stdout).unwrap();
+            }
+            if let Some(mut err) = child.stderr.take() {
+                err.read_to_end(&mut stderr).unwrap();
+            }
+            return TimedOutput {
+                status,
+                stdout,
+                stderr,
+            };
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "command {:?} timed out after {timeout:?}",
+                cmd.get_program()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pids_with_cmdline(needle: &str) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(raw) = fs::read(format!("/proc/{pid}/cmdline")) else {
+            continue;
+        };
+        let cmdline = String::from_utf8_lossy(&raw);
+        if cmdline.contains(needle) {
+            pids.push(pid);
+        }
+    }
+    pids
+}
+
+fn temp_runtime() -> (TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let runtime = tmp.path().join("run");
+    fs::create_dir(&runtime).unwrap();
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
+    (tmp, runtime)
+}
+
+#[test]
+fn registered_call_is_forwarded() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let out = env.client(&["--app", "joplin", "--register", "echo", "--text", "hi"]);
+    assert_eq!(out.trim(), "OK joplin:hi", "{}", env.log());
+}
+
+#[test]
+fn app_a_cannot_read_app_b_items() {
+    let env = TestEnv::new(&build_config(&["joplin", "geary"], "", None));
+
+    let search = env.client(&["--app", "geary", "--register", "search"]);
+    assert!(
+        search.contains("ITEMS /item/geary/1"),
+        "unexpected search output: {search}"
+    );
+
+    let cross = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "get-secret",
+        "--path",
+        "/item/geary/1",
+    ]);
+    assert!(
+        cross.contains("UnknownObject"),
+        "cross-app read was not denied by the store boundary: {cross}"
+    );
+    assert!(
+        !cross.contains("SECRET"),
+        "cross-app read returned a secret: {cross}"
+    );
+
+    let own = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "get-secret",
+        "--path",
+        "/item/joplin/1",
+    ]);
+    assert_eq!(own.trim(), "SECRET text/plain joplin");
+}
+
+#[test]
+fn unknown_caller_is_denied() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let out = env.client(&["--app", "joplin", "echo", "--text", "nope"]);
+    assert!(
+        out.contains("AccessDenied"),
+        "unknown caller was not denied: {out}"
+    );
+}
+
+#[test]
+fn unconfigured_app_is_denied() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let out = env.client(&["--app", "rogue", "--register", "echo", "--text", "nope"]);
+    assert!(
+        out.contains("AccessDenied"),
+        "app outside apps.toml was not denied: {out}"
+    );
+}
+
+#[test]
+fn stale_registry_entry_is_denied() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let out = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "--stale-registry",
+        "echo",
+        "--text",
+        "nope",
+    ]);
+    assert!(
+        out.contains("AccessDenied"),
+        "stale starttime was accepted: {out}"
+    );
+}
+
+#[test]
+fn symlink_registry_entry_is_denied() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let out = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "--symlink-registry",
+        "echo",
+        "--text",
+        "nope",
+    ]);
+    assert!(
+        out.contains("AccessDenied"),
+        "symlinked registry entry was followed: {out}"
+    );
+}
+
+#[test]
+fn complex_bodies_round_trip() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let out = env.client(&["--app", "joplin", "--register", "complex"]);
+    assert_eq!(out.trim(), "COMPLEX v /test/path 0:1:2:255");
+}
+
+#[test]
+fn variant_bodies_round_trip() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let out = env.client(&["--app", "joplin", "--register", "echo-variant"]);
+    assert!(out.starts_with("OK joplin:"), "{out}");
+    assert!(out.contains("value"), "{out}");
+}
+
+#[test]
+fn signals_are_scoped_to_the_app() {
+    let env = TestEnv::new(&build_config(&["joplin", "geary"], "", None));
+
+    let joplin = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "watch-emit",
+        "--listen-ms",
+        "900",
+    ]);
+    let geary = env.client(&[
+        "--app",
+        "geary",
+        "--register",
+        "watch-emit",
+        "--listen-ms",
+        "900",
+    ]);
+
+    assert!(
+        joplin.contains("SIGNAL joplin"),
+        "joplin did not receive its signal: {joplin}"
+    );
+    assert!(
+        !joplin.contains("SIGNAL geary"),
+        "joplin received geary's signal: {joplin}"
+    );
+    assert!(
+        geary.contains("SIGNAL geary"),
+        "geary did not receive its signal: {geary}"
+    );
+    assert!(
+        !geary.contains("SIGNAL joplin"),
+        "geary received joplin's signal: {geary}"
+    );
+}
+
+#[test]
+fn spoofed_name_owner_changed_cannot_silence_signals() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let out = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "watch-spoof",
+        "--listen-ms",
+        "900",
+    ]);
+    assert!(
+        out.contains("SIGNAL joplin"),
+        "a spoofed NameOwnerChanged removed the caller: {out}"
+    );
+}
+
+#[test]
+fn unregistered_watcher_receives_no_signals() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let out = env.client(&["--app", "joplin", "watch-emit", "--listen-ms", "900"]);
+    assert!(
+        !out.contains("SIGNAL"),
+        "unregistered connection received signals: {out}"
+    );
+}
+
+#[test]
+fn direct_exe_allowlist_maps_unsandboxed_app() {
+    let extra = format!("[[direct]]\nexe = \"{}\"\napp = \"direct\"\n", client_bin());
+    let env = TestEnv::new(&build_config(&["direct"], &extra, None));
+    let out = env.client(&["--app", "direct", "echo", "--text", "hi"]);
+    assert_eq!(out.trim(), "OK direct:hi", "{}", env.log());
+}
+
+#[test]
+fn provider_failure_is_fail_closed() {
+    let env = TestEnv::new(&build_config(&["broken"], "", Some(r#"["/bin/false"]"#)));
+    let out = env.client(&["--app", "broken", "--register", "echo", "--text", "nope"]);
+    assert!(
+        out.contains("ERROR") && !out.contains("OK"),
+        "provider failure did not fail closed: {out}"
+    );
+}
+
+#[test]
+fn provider_is_restarted_after_its_bus_dies() {
+    let app = format!("restart{}", unique_suffix());
+    let env = TestEnv::new(&build_config(&[&app], "", None));
+    let app_args = ["--app", app.as_str(), "--register", "echo", "--text", "one"];
+    let first = env.client(&app_args);
+    assert_eq!(first.trim(), format!("OK {app}:one"));
+
+    let needle = format!("{app}.bus.conf");
+    let daemons = pids_with_cmdline(&needle);
+    assert!(
+        !daemons.is_empty(),
+        "cannot find private dbus-daemon for {app}"
+    );
+    for pid in daemons {
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+    }
+    std::thread::sleep(Duration::from_millis(500));
+
+    let mut last = String::new();
+    for _ in 0..3 {
+        last = env.client(&["--app", app.as_str(), "--register", "echo", "--text", "two"]);
+        if last.trim() == format!("OK {app}:two") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    panic!("provider was not restarted: {last}\n{}", env.log());
+}
+
+#[test]
+fn no_reply_expected_does_not_break_the_broker() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let out = env.client(&["--app", "joplin", "--register", "no-reply"]);
+    assert_eq!(out.trim(), "SENT");
+    let out = env.client(&["--app", "joplin", "--register", "echo", "--text", "after"]);
+    assert_eq!(out.trim(), "OK joplin:after");
+}
+
+#[test]
+fn second_broker_on_the_same_bus_fails() {
+    let env = TestEnv::new(&build_config(&["joplin"], "", None));
+    let config = env._tmp.path().join("apps.toml");
+    let mut second = Command::new(broker_bin())
+        .arg("serve")
+        .env("DBUS_SESSION_BUS_ADDRESS", &env.address)
+        .env("PASS_SECRET_BROKER_RUNTIME_DIR", &env.runtime)
+        .env("PASS_SECRET_BROKER_CONFIG", &config)
+        .env("RUST_LOG", "warn")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let status = wait_child(&mut second, Duration::from_secs(5));
+    assert!(
+        status.is_some(),
+        "second broker kept running instead of failing on the name conflict"
+    );
+    assert!(!status.unwrap().success(), "second broker reported success");
+}
+
+#[test]
+fn systemd_units_drop_privileges_and_preserve_the_runtime_dir() {
+    let broker = include_str!("../contrib/systemd/pass-secret-broker.service");
+    let provider = include_str!("../contrib/systemd/pass-secret-provider@.service");
+
+    for (name, unit) in [("broker", broker), ("provider", provider)] {
+        for required in [
+            "CapabilityBoundingSet=\n",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=read-only",
+            "RestrictAddressFamilies=AF_UNIX",
+            "RestrictNamespaces=yes",
+            "RuntimeDirectoryPreserve=yes",
+        ] {
+            assert!(
+                unit.contains(required),
+                "{name}.service is missing {required:?}"
+            );
+        }
+    }
+    assert!(provider.contains("BindsTo=pass-secret-broker.service"));
+    assert!(broker.contains("PrivateDevices=yes"));
+    assert!(
+        provider.contains("ReadWritePaths=-%h/.password-store/secret-service/%i"),
+        "provider store must be writable only for its own app"
+    );
+    assert!(
+        !provider.contains("ReadWritePaths=-%h/.password-store/secret-service\n"),
+        "provider must not make the shared secret-service tree writable"
+    );
+}
+
+#[test]
+fn provider_run_removes_socket_on_sigterm() {
+    let (_tmp, runtime) = temp_runtime();
+    let socket = runtime.join("lifecycle.bus");
+    let config = runtime.join("lifecycle.bus.conf");
+    let mut child = Command::new(broker_bin())
+        .args([
+            "provider-run",
+            "--app",
+            "lifecycle",
+            "--socket",
+            socket.to_str().unwrap(),
+            "--",
+            provider_bin(),
+            "--app",
+            "lifecycle",
+        ])
+        .env("PASS_SECRET_BROKER_RUNTIME_DIR", &runtime)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !socket.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(socket.exists(), "provider-run did not create its socket");
+    assert!(
+        config.exists(),
+        "provider-run did not create its bus config"
+    );
+
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGTERM);
+    }
+    assert!(
+        wait_child(&mut child, Duration::from_secs(5)).is_some(),
+        "provider-run did not exit on SIGTERM"
+    );
+    assert!(!socket.exists(), "socket was not removed on shutdown");
+    assert!(!config.exists(), "bus config was not removed on shutdown");
+}
+
+fn wait_child(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
