@@ -81,6 +81,7 @@ cargo test --features test-support
 - signal が同じ app の caller にだけ unicast される
 - broker の name 二重所有が失敗する
 - provider-run の SIGTERM 後 socket cleanup
+- systemd unit の権限分離と `RuntimeDirectoryPreserve`
 
 ## 使い方
 
@@ -150,9 +151,20 @@ systemctl --user enable --now pass-secret-broker.service
 
 provider は broker が必要になったときに
 `systemctl --user start pass-secret-provider@<app>.service` で起動されます。
+provider は broker に `BindsTo` しているため、broker が止まると一緒に止まります。
+
+unit は capability をすべて落とし、`AF_UNIX` 以外の socket を禁止し、
+home を read-only にしています。broker の runtime dir は
+`RuntimeDirectoryPreserve=yes` で broker 再起動後も registry を残します。
 
 各 app の store は `~/.password-store/secret-service/<app>/` です。
-`.gpg-id` は root の `.gpg-id` をコピーしてください。
+provider の home は read-only なので、**provider を起動する前に store を
+作ってください**。`.gpg-id` は root の `.gpg-id` をコピーします。
+
+```sh
+install -d -m 0700 ~/.password-store/secret-service/joplin
+cp ~/.password-store/.gpg-id ~/.password-store/secret-service/joplin/.gpg-id
+```
 
 ## 移行
 

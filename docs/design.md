@@ -162,6 +162,13 @@ socket と `org.freedesktop.secrets` の name owner が現れるまで待つ。
 (テストや開発では `provider-run --die-with-parent` を使う)。
 provider が途中で停止した場合は、次の call で再接続・再起動を 1 回試みる。
 
+unit は `CapabilityBoundingSet=` で capability を落とし、
+`RestrictAddressFamilies=AF_UNIX` で network socket を禁止する。
+provider の home は read-only で、書き込めるのは自 app の store だけである。
+`RuntimeDirectoryPreserve=yes` により、provider の停止や broker の再起動で
+共有 runtime dir (registry と他 app の socket) を消さない。provider は
+broker に `BindsTo` し、broker 停止時に残らないようにする。
+
 ### 6.2 store
 
 - `~/.password-store/secret-service/<app>/` を pass store として使う。

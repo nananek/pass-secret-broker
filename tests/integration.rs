@@ -544,6 +544,39 @@ fn second_broker_on_the_same_bus_fails() {
 }
 
 #[test]
+fn systemd_units_drop_privileges_and_preserve_the_runtime_dir() {
+    let broker = include_str!("../contrib/systemd/pass-secret-broker.service");
+    let provider = include_str!("../contrib/systemd/pass-secret-provider@.service");
+
+    for (name, unit) in [("broker", broker), ("provider", provider)] {
+        for required in [
+            "CapabilityBoundingSet=\n",
+            "NoNewPrivileges=yes",
+            "ProtectSystem=strict",
+            "ProtectHome=read-only",
+            "RestrictAddressFamilies=AF_UNIX",
+            "RestrictNamespaces=yes",
+            "RuntimeDirectoryPreserve=yes",
+        ] {
+            assert!(
+                unit.contains(required),
+                "{name}.service is missing {required:?}"
+            );
+        }
+    }
+    assert!(provider.contains("BindsTo=pass-secret-broker.service"));
+    assert!(broker.contains("PrivateDevices=yes"));
+    assert!(
+        provider.contains("ReadWritePaths=-%h/.password-store/secret-service/%i"),
+        "provider store must be writable only for its own app"
+    );
+    assert!(
+        !provider.contains("ReadWritePaths=-%h/.password-store/secret-service\n"),
+        "provider must not make the shared secret-service tree writable"
+    );
+}
+
+#[test]
 fn provider_run_removes_socket_on_sigterm() {
     let (_tmp, runtime) = temp_runtime();
     let socket = runtime.join("lifecycle.bus");
