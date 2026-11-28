@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use pass_secret_broker::{
-    broker, config::Config, paths::Paths, provider_run, registry::Registry, Error, Result,
+    broker, config::Config, paths::Paths, provider_cmd, provider_run, registry::Registry, Error,
+    Result,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -39,7 +40,15 @@ enum Command {
         #[arg(long)]
         pid: u32,
     },
-    /// Start a private bus and a pass-secret-service provider (systemd ExecStart).
+    /// Run the internal Secret Service provider on the private bus.
+    Provider {
+        #[arg(long)]
+        app: String,
+        /// Store root. Default: ~/.password-store/secret-service/<app>.
+        #[arg(long)]
+        store: Option<PathBuf>,
+    },
+    /// Start a private bus and a provider (systemd ExecStart).
     ProviderRun {
         #[arg(long)]
         app: String,
@@ -92,6 +101,21 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Command::Serve => {
             let config = Config::load(&paths.config_path)?;
             broker::run(config, paths).await?;
+            Ok(0)
+        }
+        Command::Provider { app, store } => {
+            let store = match store {
+                Some(path) => path,
+                None => {
+                    let home = std::env::var_os("HOME").ok_or_else(|| {
+                        Error::Config("HOME is unset and --store was not provided".into())
+                    })?;
+                    PathBuf::from(home)
+                        .join(".password-store/secret-service")
+                        .join(&app)
+                }
+            };
+            provider_cmd::run(app, store).await?;
             Ok(0)
         }
         Command::Register { app, pid } => {

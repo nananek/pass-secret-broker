@@ -9,8 +9,11 @@ pub mod identity;
 pub mod paths;
 pub mod procfs;
 pub mod provider;
+pub mod provider_cmd;
 pub mod provider_run;
 pub mod registry;
+pub mod secret_service;
+pub mod store;
 
 use std::path::Path;
 
@@ -37,6 +40,14 @@ pub enum Error {
     Proc(String),
     #[error("provider error: {0}")]
     Provider(String),
+    #[error("store error: {0}")]
+    Store(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("gpg error: {0}")]
+    Gpg(String),
     #[error("internal error: {0}")]
     Internal(String),
 }

@@ -43,7 +43,20 @@ systemd unit で `~/.password-store/secret-service` だけが bind されてい�
 | `Default/keyring_https_github_com_<owner>_copilot_cli_*` | Copilot CLI |
 | `Default/password_for_antigravity_on_gemini__*` | agy / Antigravity (別 entry) |
 
-`Default/attributes.redb` / `collections.redb` は pass-secret-service の metadata である。値は GPG 暗号化された `.gpg` ファイルである。
+`Default/attributes.redb` / `collections.redb` は旧 pass-secret-service の metadata である。値は GPG 暗号化された `.gpg` ファイルである。
+
+internal provider 移行後の store は次の形になる。旧 store とは自動変換しない。
+
+```
+~/.password-store/secret-service/<app>/
+  .gpg-id
+  metadata.json
+  Default/<item-id>.gpg
+```
+
+外部 provider を `-d ~/.password-store/secret-service/<app>` で動かしていた
+期間の store は `<app>/secret-service/<collection>` になる。internal provider
+はこの二重の `secret-service` を引き継がない。
 
 `<smb-user>` / `<host>` はローカルのユーザー名・ホスト名なので記載しない。
 filename / label に user@host が入る = **secret だけでなく metadata も
@@ -69,7 +82,8 @@ GPG 復号は YubiKey で承認する。移行は各 app の新 store に再入�
 - Secret Service API に caller 認証が無いことは unit のコメントにも明記
 
 broker 導入後はこの unit を session bus の owner から外し、
-app ごとの provider に置き換える。
+app ごとの provider に置き換える。internal provider は
+`pass-secret-broker provider` として同じ binary で動かす。
 
 ## 6. 移行対象の優先度
 

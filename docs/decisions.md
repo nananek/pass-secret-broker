@@ -51,9 +51,10 @@
 ## ADR-004: provider / store はアプリごとに分離する
 
 - Status: accepted
-- Decision: app ごとに `pass-secret-service` を private bus で起動し、
+- Decision: app ごとに provider プロセスを private bus で起動し、
   store も `~/.password-store/secret-service/<app>` に分ける。
-  broker は item の attribute filter をしない。
+  broker は item の attribute filter をしない。provider は初期実装では
+  外部 `pass-secret-service` だったが、ADR-017 で internal provider に置き換える。
 - Rejected: 1 provider + attribute filter
   - Secret Service の `SearchItems` / `GetSecrets` / `CreateItem` /
     `Delete` を item 単位で filter する必要があり、API の実装範囲が広い。
@@ -126,10 +127,10 @@
   - `async-io`: Apache-2.0 OR MIT
   - `serde` / `clap` / `toml`: MIT OR Apache-2.0
   - `tracing`: MIT
-  - `pass-secret-service`: GPL-3.0-or-later。broker は D-Bus 越しに別プロセスとして
-    呼び出すだけで、リンクも同梱もしない。
-- Reason: broker 本体と計画中の Rust 依存は permissive license で揃う。
-  GPL の provider は runtime dependency として分離できる。
+  - 内部 provider: RustCrypto (`aes`, `cbc`, `hkdf`, `sha2`), `serde_json`,
+    `zeroize` は MIT / Apache-2.0。GPL の `pass-secret-service` は
+    runtime dependency から外す (ADR-017)。
+- Reason: broker 本体と provider を permissive license で揃える。
 
 ## ADR-011: provider の起動は start_command + provider-run で行う
 
@@ -138,8 +139,8 @@
   起動する。既定は
   `systemctl --user start pass-secret-provider@{app}.service`。
   unit の `ExecStart` は `pass-secret-broker provider-run --app %i -- ...` とし、
-  この subcommand が private `dbus-daemon` と `pass-secret-service` を
-  supervise する。
+  この subcommand が private `dbus-daemon` と provider を supervise する。
+  provider 本体は ADR-017 の internal provider。
 - Reason: 本番は systemd に lifecycle を任せ、テストと開発では同じ binary で
   private bus を再現できる。`ExecStartPre` で `dbus-daemon` を fork すると
   socket の所有と終了処理が曖昧になる。
@@ -206,3 +207,96 @@
 - Consequence: provider は gpg のため `~/.gnupg` と `%t/gnupg` を
   `ReadWritePaths=` で明示し、`gpg-agent.socket` を `Wants=` / `After=` で
   要求する。
+
+## ADR-017: pass 管理を internal provider に置き換える
+
+- Status: accepted
+- Decision: 外部 `pass-secret-service` を runtime dependency から外し、
+  `pass-secret-broker provider` subcommand として同じリポジトリで実装する。
+  broker の D-Bus 転送層はそのまま使い、provider の store / GPG / Secret
+  Service 実装だけを置き換える。
+- Reason: 外部 provider v0.7.1 の `CreateCollection` が label をそのまま
+  ファイルパスに使い、絶対 path / `..` で store 外や別 app の store に
+  directory と `attributes.redb` を作れることを確認した。broker は raw
+  method を転送するため、この欠陥は broker の store 分離を直接破る。
+  外部の修正を待たず、同じレビューで得た要件を実装に入れる。
+- Rejected:
+  - 外部 provider の patch を待つ: broker の分離が成立しない期間が残る。
+  - broker 側で label を検査する: raw 転送の利点を失い、Secret Service の
+    method / signature を broker が解釈する必要が出る。
+- Consequences: GPL の runtime dependency が消える。store layout は
+  ADR-018 で固定する。既存 secret は再入力 (ADR-007)。
+
+## ADR-018: store は `<store>/<collection>/<item>.gpg` + metadata.json
+
+- Status: accepted
+- Decision:
+  - app の store root は `~/.password-store/secret-service/<app>`。
+  - collection は store root 直下。`secret-service` をさらに挟まない。
+  - item は `<store>/<collection-id>/<item-id>.gpg`。
+  - label / attributes / alias / timestamp は store root の
+    `metadata.json` (0600) に置く。
+  - secret 本体だけを GPG で暗号化する。metadata は平文。
+- Reason: 外部 provider は常に `secret-service` を挟むため、`-d` で app store
+  を指定すると `<app>/secret-service/<collection>` になり、設計と移行手順が
+  ずれる。internal provider では store root を明示し、collection を直下に
+  置く。redb ではなく JSON にすることで、初期実装の atomic 全置換と
+  schema 移行を単純にする。
+- Rejected:
+  - collection ごとの `attributes.redb`: 依存とスキーマ移行が増える。
+  - metadata も GPG 暗号化: label / attributes の検索に毎回復号が必要になり、
+    初期実装の範囲を超える。
+- Limitation: metadata は同一 UID から読める。secret 本体は GPG で保護する。
+
+## ADR-019: label と ID を分離し、パスは fd 相対で解決する
+
+- Status: accepted
+- Decision:
+  - collection ID は `Default` または `c_<24 base32>`、item ID は
+    `i_<24 base32>`。文字集合は `[A-Za-z0-9_-]`、64 bytes 以下。
+  - D-Bus の Label は表示名としてのみ保存し、path に使わない。
+  - すべての store file 操作は root directory fd からの `openat` /
+    `mkdirat` / `renameat` / `unlinkat` で行う。`O_NOFOLLOW` を付け、
+    絶対 path / `..` / symlink を拒否する。
+  - object path 変換は `Result` を返し、`unwrap` しない。
+- Reason: 外部 provider の critical 脆弱性は label を ID と path に流用した
+  ことだった。ID をサーバ生成にし、path を fd 相対にすれば、label の文字種に
+  関わらず store 外へ出られない。`unwrap` を禁止すれば、不正な store entry で
+  daemon が起動不能になる持続的 DoS も避けられる。
+- Test: external review の 7 件を internal provider に移植する。
+
+## ADR-020: Secret Service は必要な範囲を実装し、session を先に認証する
+
+- Status: accepted
+- Decision:
+  - Service / Collection / Item / Session の必要な method と property を実装する。
+  - Prompt は作らず `/` を返す。Lock は no-op。
+  - `plain` と `dh-ietf1024-sha256-aes128-cbc-pkcs7` を実装する。
+  - session の sender 確認を復号・暗号化より前に置く。
+  - DH public key は 128 bytes、IV は 16 bytes に限定する。
+  - provider から見た sender は broker の unique name である。同じ app の
+    複数プロセスは同じ session 空間を共有する (store も同じ)。異なる app は
+    別 provider / 別 socket で、session path を共有しない。
+- Reason: libsecret / keytar の動作に必要な範囲を満たしつつ、外部 provider で
+  見つかった「復号してから session を確認する」「IV 長で panic する」を
+  繰り返さない。Prompt / Lock は初期実装の範囲外として明示する。
+- Rejected:
+  - session 認証を暗号化時だけ行う: pinentry / notification の誘発を許す。
+  - 可変長 IV を受理する: panic と暗号の取り違えにつながる。
+
+## ADR-021: GPG は argv で起動し、secret は atomic に書く
+
+- Status: accepted
+- Decision:
+  - `gpg` は shell を介さず argv で起動する。recipient は `.gpg-id` の行を
+    `--recipient=<id>` として渡す。
+  - 復号は `gpg --decrypt`、暗号化は `gpg --encrypt`。timeout を設け、
+    timeout 時は child を kill する。
+  - secret は collection directory 内の temp file (0600) に書き、fsync 後
+    rename する。失敗時に既存 item を壊さない。
+  - 平文 buffer は zeroize する。
+  - `PASSWORD_STORE_GPG_OPTS` は読まない。
+- Reason: 外部 provider は平文を直接 truncate し、symlink を追従し、
+  GPG の timeout も無かった。secret の保存は atomic にし、入力は argv で
+  固定する。
+- Limitation: gpg-agent / pinentry の待ち時間は timeout の範囲内で許容する。
