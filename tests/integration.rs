@@ -653,8 +653,10 @@ fn internal_provider_items_are_scoped_to_the_app() {
         "get-secret-internal",
         "--path",
         item,
+        "--expect",
+        "joplin-value",
     ]);
-    assert_eq!(own.trim(), "SECRET text/plain joplin-value");
+    assert_eq!(own.trim(), "MATCH");
 
     let other = env.client(&[
         "--app",
@@ -663,6 +665,8 @@ fn internal_provider_items_are_scoped_to_the_app() {
         "get-secret-internal",
         "--path",
         item,
+        "--expect",
+        "joplin-value",
     ]);
     assert!(
         other.contains("ERROR") && !other.contains("joplin-value"),

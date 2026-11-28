@@ -70,10 +70,12 @@ mod imp {
             #[arg(long = "attr", value_name = "K=V")]
             attrs: Vec<String>,
         },
-        /// Read an item using a plain session.
+        /// Read an item using a plain session and compare it with --expect.
         GetSecretInternal {
             #[arg(long)]
             path: String,
+            #[arg(long)]
+            expect: String,
         },
         /// Open a DH session and print the server public key length.
         CheckDh,
@@ -405,7 +407,7 @@ mod imp {
                 Ok(path) => println!("ITEM {path}"),
                 Err(e) => println!("ERROR {e}"),
             },
-            Mode::GetSecretInternal { path } => {
+            Mode::GetSecretInternal { path, expect } => {
                 let session = match open_plain(&connection).await {
                     Ok(session) => session,
                     Err(e) => {
@@ -432,11 +434,11 @@ mod imp {
                 match reply {
                     Ok(msg) => {
                         let (secret,): (Secret,) = msg.body().deserialize()?;
-                        println!(
-                            "SECRET {} {}",
-                            secret.content_type,
-                            String::from_utf8_lossy(&secret.value)
-                        );
+                        if secret.value == expect.as_bytes() {
+                            println!("MATCH");
+                        } else {
+                            println!("MISMATCH");
+                        }
                     }
                     Err(e) => print_error(e),
                 }

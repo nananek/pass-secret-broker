@@ -10,7 +10,7 @@ use aes::{
 use hkdf::Hkdf;
 use num_bigint::BigUint;
 use num_traits::One;
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::OsRng, Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zbus::{OwnedObjectPath, Type};
@@ -113,8 +113,7 @@ impl Transfer {
                 content_type: "text/plain".into(),
             }),
             Self::Dh(dh) => {
-                let mut iv = [0u8; 16];
-                OsRng.fill_bytes(&mut iv);
+                let iv: [u8; 16] = OsRng.gen();
                 let ciphertext = Aes128CbcEnc::new(
                     GenericArray::from_slice(&dh.key),
                     GenericArray::from_slice(&iv),
