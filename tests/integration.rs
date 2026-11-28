@@ -643,7 +643,11 @@ fn internal_provider_items_are_scoped_to_the_app() {
         "--attr",
         "application=joplin",
     ]);
-    assert!(created.starts_with("ITEM "), "{created}");
+    assert!(
+        created.starts_with("ITEM "),
+        "{created}\nbroker log:\n{}",
+        env.log()
+    );
     let item = created.split_whitespace().nth(1).unwrap();
 
     let own = env.client(&[
@@ -678,6 +682,54 @@ fn internal_provider_items_are_scoped_to_the_app() {
         !geary_search.contains(item),
         "geary saw joplin's item: {geary_search}"
     );
+}
+
+#[test]
+fn audit_log_excludes_secret_values() {
+    let env = TestEnv::new(&internal_config(&["joplin"]));
+    env.create_store("joplin");
+    env.seed_gpg_id("joplin");
+
+    let secret = "audit-secret-value";
+    let label = "audit-label-value";
+    let attr = "audit-key=audit-attribute-value";
+    let created = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "create-item",
+        "--collection",
+        "/org/freedesktop/secrets/collection/Default",
+        "--label",
+        label,
+        "--secret",
+        secret,
+        "--attr",
+        attr,
+    ]);
+    assert!(created.starts_with("ITEM "), "{created}");
+    let item = created.split_whitespace().nth(1).unwrap();
+
+    let read = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "get-secret-internal",
+        "--path",
+        item,
+        "--expect",
+        secret,
+    ]);
+    assert_eq!(read.trim(), "MATCH");
+
+    let log = env.log();
+    assert!(
+        log.contains("Secret Service call"),
+        "audit log is missing:\n{log}"
+    );
+    for value in [secret, label, "audit-attribute-value"] {
+        assert!(!log.contains(value), "broker log leaked {value:?}:\n{log}");
+    }
 }
 
 #[test]

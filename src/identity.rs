@@ -9,6 +9,13 @@ use zbus::{
 
 use crate::{config::Config, procfs, registry::Registry, Result};
 
+/// A resolved Secret Service caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCaller {
+    pub app: String,
+    pub pid: u32,
+}
+
 /// Resolves a D-Bus sender to a configured app id.
 ///
 /// Order is fixed by ADR-006 and ADR-009:
@@ -40,10 +47,10 @@ impl CallerResolver {
         })
     }
 
-    /// Returns the app id, or `None` for any fail-closed denial. Internal
-    /// failures are logged and also become `None`, so a broker bug cannot turn
-    /// into an allow.
-    pub async fn resolve(&self, sender: &UniqueName<'_>) -> Option<String> {
+    /// Returns the app id and caller PID, or `None` for any fail-closed
+    /// denial. Internal failures are logged and also become `None`, so a
+    /// broker bug cannot turn into an allow.
+    pub async fn resolve(&self, sender: &UniqueName<'_>) -> Option<ResolvedCaller> {
         let bus_name = match BusName::try_from(sender.as_str()) {
             Ok(name) => name.to_owned(),
             Err(e) => {
@@ -75,7 +82,10 @@ impl CallerResolver {
                     return None;
                 }
                 debug!("pid {pid} resolved via registry to '{}'", entry.app);
-                return Some(entry.app);
+                return Some(ResolvedCaller {
+                    app: entry.app,
+                    pid,
+                });
             }
             Ok(None) => {}
             Err(e) => {
@@ -96,7 +106,10 @@ impl CallerResolver {
         match self.config.direct_app_for_exe(&exe) {
             Some(app) => {
                 debug!("pid {pid} resolved via exe {} to '{app}'", exe.display());
-                Some(app.to_string())
+                Some(ResolvedCaller {
+                    app: app.to_string(),
+                    pid,
+                })
             }
             None => {
                 debug!(

@@ -415,9 +415,12 @@ max_concurrent_calls = 128
 
 ### 監査
 
-- broker の log に app ID / caller PID / method を出す (secret は出さない)。
+- broker の log に app ID / caller PID / sender / method / object path を出す
+  (secret の値は出さない)。
 - provider の log に collection ID / item ID / operation を出す
   (label / secret / attributes の値は出さない)。
+- デスクトップ通知は出さない。読み出しごとの通知は日常操作では絶えず、
+  監査の役に立たない。
 - provider は `last-accessor` を実装しない。broker の接続が 1 つなので
   provider から元の app プロセスは特定できない。必要なら broker 側で
   method と app ID を記録する。
@@ -503,5 +506,6 @@ provider の API に合わせて移植する。外部 provider の commit
 - Prompt / Lock の対話 UI を将来入れるか。
 - item の最大サイズ / 最大件数。初期値は 1 MiB / collection 4096 件。
 - 旧 store の自動 import は作らない。
-- `last-accessor` / 通知を broker 側で実装するか。
+- 通知は実装しない。`last-accessor` は provider が元アプリを特定できないため
+  実装しない。
 - Windows / macOS のサポート。初期実装は Linux のみ。

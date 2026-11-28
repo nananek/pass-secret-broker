@@ -13,7 +13,7 @@ use zbus::{
 
 use crate::{
     config::Config,
-    identity::CallerResolver,
+    identity::{CallerResolver, ResolvedCaller},
     paths::Paths,
     provider::{ForwardError, Providers},
     registry::Registry,
@@ -99,10 +99,19 @@ async fn handle_call(
         return;
     };
 
-    let app = match resolver.resolve(&sender).await {
-        Some(app) => app,
+    let header = msg.header();
+    let method = header.member().map(|m| m.as_str()).unwrap_or("?");
+    let path = header.path().map(|p| p.as_str()).unwrap_or("?");
+
+    let resolved = match resolver.resolve(&sender).await {
+        Some(resolved) => resolved,
         None => {
-            debug!("denying caller {sender}");
+            info!(
+                caller = %sender,
+                method = %method,
+                path = %path,
+                "denying unregistered Secret Service caller"
+            );
             let _ = reply(
                 &connection,
                 &msg,
@@ -114,6 +123,19 @@ async fn handle_call(
             return;
         }
     };
+
+    // Audit trail: record who called what, but never the message body. The
+    // body carries labels, attributes and secrets.
+    info!(
+        app = %resolved.app,
+        caller = %sender,
+        pid = resolved.pid,
+        method = %method,
+        path = %path,
+        "Secret Service call"
+    );
+
+    let app = resolved.app;
 
     let provider = match providers.get(&app).await {
         Ok(provider) => provider,
@@ -230,6 +252,6 @@ async fn spawn_name_owner_cleanup(
 pub async fn resolve_name<'a>(
     resolver: &CallerResolver,
     sender: &'a UniqueName<'a>,
-) -> Option<String> {
+) -> Option<ResolvedCaller> {
     resolver.resolve(sender).await
 }
