@@ -78,7 +78,10 @@ pub async fn run(
     let address = format!("unix:path={}", socket.display());
     let mut child = match Command::new(&command[0])
         .args(&command[1..])
-        .env("DBUS_SESSION_BUS_ADDRESS", &address)
+        // Do not overwrite DBUS_SESSION_BUS_ADDRESS: gpg starts pinentry as a
+        // child, and pinentry-gnome3 must talk to the real session bus even
+        // though the provider itself uses the private one.
+        .env(crate::secret_service::PRIVATE_BUS_ENV, &address)
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())

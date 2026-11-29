@@ -283,6 +283,8 @@
 - Rejected:
   - session 認証を暗号化時だけ行う: pinentry / notification の誘発を許す。
   - 可変長 IV を受理する: panic と暗号の取り違えにつながる。
+- Superseded: Prompt を作らない点は維持。Lock / Unlock / `Locked` の扱いは
+  ADR-023 で置き換える。
 
 ## ADR-021: GPG は argv で起動し、secret は atomic に書く
 
@@ -359,3 +361,30 @@
   - exe を読む別プロセスを sandbox の外に置く: 同じ exe であることは
     確認できるが、broker とそのプロセスの間の IPC と unit が増える。
     同一 UID を threat model 外にする現状では、cmdline fallback で足りる。
+
+## ADR-023: Locked / Unlock を GPG の PIN 要求に結びつける
+
+- Status: accepted
+- Decision:
+  - store は起動直後 `Locked=true`。復号に成功した時点で `false` にする。
+  - `Unlock` は渡された object に対して gpg 復号を 1 回実行し、pinentry が
+    PGP カード PIN を要求するのを待つ。成功したら object と `/` を返す。
+  - 復号失敗が pinentry 不在、`Inappropriate ioctl`、PIN / passphrase の
+    拒否、secret key 不在に由来する場合は
+    `org.freedesktop.Secret.Error.IsLocked` を返す。generic な `Failed` には
+    しない。
+  - `Lock` は store を locked と記録する。gpg-agent の cache は消さない。
+  - `provider-run` は private bus を `PASS_SECRET_BROKER_BUS_ADDRESS` で
+    渡し、`DBUS_SESSION_BUS_ADDRESS` は変更しない。
+- Reason: 従来は `Locked=false` / `Unlock` no-op だった。client は store を
+  unlock 済みと判断して Unlock を呼ばず、復号に失敗すると空のパスワード相当
+  として扱っていた。PIN 未入力の store を locked として公開し、Unlock で
+  pinentry を起動すれば、起動時に PIN を要求できる。private bus を
+  `DBUS_SESSION_BUS_ADDRESS` に上書きすると、gpg が起動する pinentry-gnome3
+  が desktop の session bus に到達できない。
+- Rejected:
+  - `Prompt` object を返して非同期に unlock する: Prompt / 通知の実装範囲が
+    広がる。初期実装では `Unlock` を同期にする。
+- Limitation: `Unlock` は pinentry の完了まで待つため、broker の reply timeout
+  (既定 120 秒) を超える PIN 入力は `NoReply` になる。`Lock` は表示上の状態
+  だけで、agent の cache は残る。

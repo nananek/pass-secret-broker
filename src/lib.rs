@@ -48,6 +48,8 @@ pub enum Error {
     InvalidInput(String),
     #[error("gpg error: {0}")]
     Gpg(String),
+    #[error("store is locked: {0}")]
+    Locked(String),
     #[error("internal error: {0}")]
     Internal(String),
 }

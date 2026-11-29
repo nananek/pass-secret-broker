@@ -97,6 +97,9 @@ cargo test --features test-support
 - store の ID、metadata、絶対 path、`..`、symlink、0600
 - 内蔵 provider の 2 アプリ分離、collection label のパストラバーサル拒否
 - 内蔵 provider の item 作成と取得 (テスト用 gpg を使用)
+- PIN 未入力の store が `Locked=true` を返し、`GetSecret` が
+  `org.freedesktop.Secret.Error.IsLocked` になり、`Unlock` が gpg を起動して
+  PIN を要求すること
 
 ## 使い方
 
@@ -196,6 +199,15 @@ user namespace を作り、PAM / setuid の子プロセスを壊すためです�
 provider は GPG のため `~/.gnupg` と `%t/gnupg` だけ読み書き可能にし、
 `gpg-agent.socket` を要求します。
 
+PIN は provider が起動する `gpg` から gpg-agent / pinentry に要求されます。
+GUI の pinentry が開かない場合は、systemd user manager にグラフィカル環境が
+渡っているか確認してください。
+
+```sh
+systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP
+systemctl --user restart gpg-agent.socket
+```
+
 各アプリの store は `~/.password-store/secret-service/<app>/` で、中は次の形です。
 
 ```text
@@ -282,8 +294,14 @@ method、object path を journal に記録します。secret の値、label、at
 
 ## 制限
 
-- Secret Service の完全実装ではありません。Prompt / Lock の対話 UI は
-  実装せず、prompt は常に `/` を返します。Session は実装しています。
+- Secret Service の完全実装ではありません。Prompt の対話 UI は実装せず、
+  prompt は常に `/` を返します。Session は実装しています。
+- store は起動直後 `Locked=true` です。`Unlock` は prompt を返さず、その場で
+  gpg を起動して pinentry の完了まで待ちます。復号に成功すると
+  `Locked=false` になります。PIN が拒否された場合やカードが無い場合は
+  `org.freedesktop.Secret.Error.IsLocked` を返します。
+- `Lock` は store を locked と記録するだけで、gpg-agent にキャッシュされた
+  PIN は消しません。
 - method call / reply / error / signal は broker が raw body のまま透過的に
   転送します。
 - provider の signal は、そのアプリの method call を一度でも出した呼び出し元

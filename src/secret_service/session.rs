@@ -99,6 +99,7 @@ pub fn map_store_error(error: crate::Error) -> fdo::Error {
         crate::Error::NotFound(message) => fdo::Error::UnknownObject(message),
         crate::Error::InvalidInput(message) => fdo::Error::InvalidArgs(message),
         crate::Error::Store(message) | crate::Error::Gpg(message) => fdo::Error::Failed(message),
+        crate::Error::Locked(message) => fdo::Error::Failed(message),
         crate::Error::Io(error) => fdo::Error::IOError(error.to_string()),
         other => fdo::Error::Failed(other.to_string()),
     }

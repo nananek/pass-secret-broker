@@ -7,7 +7,10 @@ use std::{
     io,
     os::fd::{AsRawFd, OwnedFd},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -40,6 +43,12 @@ pub struct Store {
     path: PathBuf,
     meta: Mutex<Metadata>,
     gpg_timeout: Duration,
+    // A GPG store cannot prove that its secret key is usable without running
+    // gpg. Start pessimistic and clear the flag only after a real decryption,
+    // so clients see Locked=true and call Unlock instead of assuming that an
+    // empty result means "no password".
+    locked: AtomicBool,
+    unlock_lock: Mutex<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,7 +136,54 @@ impl Store {
             path,
             meta: Mutex::new(metadata),
             gpg_timeout,
+            locked: AtomicBool::new(true),
+            unlock_lock: Mutex::new(()),
         })
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::SeqCst)
+    }
+
+    /// Marks the store locked. The GPG agent is not asked to drop cached
+    /// passphrases; the next decryption may still succeed without a prompt.
+    pub fn lock(&self) {
+        self.locked.store(true, Ordering::SeqCst);
+    }
+
+    /// Runs a decryption to make gpg-agent ask for the PGP card PIN. This
+    /// blocks until pinentry returns, which is why the Secret Service Unlock
+    /// call is synchronous in this provider.
+    pub async fn unlock(&self) -> Result<()> {
+        let _guard = self.unlock_lock.lock().await;
+        if !self.is_locked() {
+            return Ok(());
+        }
+
+        let first = {
+            let meta = self.meta.lock().await;
+            meta.collections.iter().find_map(|(collection, entry)| {
+                entry
+                    .items
+                    .keys()
+                    .next()
+                    .map(|item| (collection.clone(), item.clone()))
+            })
+        };
+        let Some((collection, item)) = first else {
+            // An empty store has no secret that requires the key.
+            self.locked.store(false, Ordering::SeqCst);
+            return Ok(());
+        };
+
+        let ciphertext = self.read_item(&collection, &item)?;
+        match self.decrypt(&ciphertext).await {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.locked.store(true, Ordering::SeqCst);
+                Err(e)
+            }
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -375,6 +431,11 @@ impl Store {
                 return Err(Error::NotFound("item does not exist".into()));
             }
         }
+        if self.is_locked() {
+            // Serialize the first gpg call so a burst of reads cannot open
+            // several pinentry prompts at once.
+            self.unlock().await?;
+        }
         let ciphertext = self.read_item(collection_id, item_id)?;
         self.decrypt(&ciphertext).await
     }
@@ -505,7 +566,13 @@ impl Store {
 
     async fn decrypt(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let gpg = Gpg::new(Vec::new(), self.gpg_timeout);
-        gpg.decrypt(ciphertext).await
+        let result = gpg.decrypt(ciphertext).await;
+        match &result {
+            Ok(_) => self.locked.store(false, Ordering::SeqCst),
+            Err(Error::Locked(_)) => self.locked.store(true, Ordering::SeqCst),
+            Err(_) => {}
+        }
+        result
     }
 
     fn read_recipients(&self) -> Result<Vec<String>> {
