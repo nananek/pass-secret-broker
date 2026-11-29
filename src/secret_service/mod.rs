@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod objects;
 pub mod paths;
 pub mod service;
@@ -13,6 +14,7 @@ use crate::{store::Store, validate_app_id, Error, Result};
 
 pub const WELL_KNOWN_NAME: &str = "org.freedesktop.secrets";
 pub const PRIVATE_BUS_ENV: &str = "PASS_SECRET_BROKER_BUS_ADDRESS";
+pub const BROKER_PID_ENV: &str = "PASS_SECRET_BROKER_BROKER_PID";
 
 /// Secret Service has its own error domain. In particular `IsLocked` tells a
 /// client that the item exists but its key still needs the PGP card PIN;
@@ -48,7 +50,12 @@ pub async fn run(app: String, store_path: PathBuf) -> Result<()> {
         Ok(address) => Builder::address(address.as_str()).build().await?,
         Err(_) => Builder::session().build().await?,
     };
-    service::Service::init(store.clone(), &connection).await?;
+    let broker_pid = std::env::var(BROKER_PID_ENV)
+        .map_err(|_| Error::Config(format!("{BROKER_PID_ENV} is not set")))?
+        .parse::<u32>()
+        .map_err(|_| Error::Config(format!("{BROKER_PID_ENV} is not a valid pid")))?;
+    let auth = Arc::new(auth::BrokerAuth::new(&connection, broker_pid).await?);
+    service::Service::init(store.clone(), auth, &connection).await?;
 
     let name = WellKnownName::try_from(WELL_KNOWN_NAME)
         .map_err(|e| Error::Internal(format!("invalid service name: {e}")))?;

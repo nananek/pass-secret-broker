@@ -955,6 +955,49 @@ esac
 }
 
 #[test]
+fn private_bus_rejects_a_client_that_is_not_the_broker() {
+    let env = TestEnv::new(&internal_config(&["joplin"]));
+    env.create_store("joplin");
+
+    // The broker call starts the provider; the direct client below never goes
+    // through the broker and writes no registry entry.
+    let _ = env.client(&["--app", "joplin", "--register", "search"]);
+    let socket = env.runtime.join("joplin.bus");
+    let mut cmd = Command::new(client_bin());
+    cmd.env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        format!("unix:path={}", socket.display()),
+    )
+    .args(["--app", "attacker", "search"]);
+    let out = run_with_timeout(cmd, CLIENT_TIMEOUT);
+    let stdout = out.to_stdout();
+    assert!(
+        stdout.contains("AccessDenied") && !stdout.contains("ITEMS"),
+        "direct private-bus client was not denied: {stdout}\nbroker:\n{}",
+        env.log()
+    );
+}
+
+#[test]
+fn provider_rejects_a_wrong_broker_pid() {
+    let start = format!(
+        r#"["{}","provider-run","--die-with-parent","--broker-pid","{}","--app","{{app}}","--","{}","provider","--app","{{app}}","--store","{{tmp}}/store-{{app}}"]"#,
+        broker_bin(),
+        std::process::id(),
+        broker_bin()
+    );
+    let env = TestEnv::new(&build_config(&["joplin"], "", Some(&start)));
+    env.create_store("joplin");
+
+    let out = env.client(&["--app", "joplin", "--register", "search"]);
+    assert!(
+        out.contains("AccessDenied") && !out.contains("ITEMS"),
+        "provider accepted a call for a wrong broker pid: {out}\nbroker:\n{}",
+        env.log()
+    );
+}
+
+#[test]
 fn internal_provider_accepts_dh_session() {
     let env = TestEnv::new(&internal_config(&["joplin"]));
     env.create_store("joplin");
@@ -1094,6 +1137,7 @@ fn provider_run_removes_socket_on_sigterm() {
     let (_tmp, runtime) = temp_runtime();
     let socket = runtime.join("lifecycle.bus");
     let config = runtime.join("lifecycle.bus.conf");
+    let broker_pid = std::process::id().to_string();
     let mut child = Command::new(broker_bin())
         .args([
             "provider-run",
@@ -1101,6 +1145,8 @@ fn provider_run_removes_socket_on_sigterm() {
             "lifecycle",
             "--socket",
             socket.to_str().unwrap(),
+            "--broker-pid",
+            &broker_pid,
             "--",
             provider_bin(),
             "--app",

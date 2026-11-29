@@ -7,6 +7,7 @@ use zbus::{
 
 use crate::{
     secret_service::{
+        auth::SharedBrokerAuth,
         map_secret_store_error,
         objects::{Collection, Item},
         paths,
@@ -20,33 +21,41 @@ use crate::{
 #[derive(Debug)]
 pub struct Service {
     pub store: Arc<Store>,
+    pub auth: SharedBrokerAuth,
 }
 
 impl Service {
-    pub async fn init(store: Arc<Store>, connection: &Connection) -> fdo::Result<Self> {
+    pub async fn init(
+        store: Arc<Store>,
+        auth: SharedBrokerAuth,
+        connection: &Connection,
+    ) -> fdo::Result<Self> {
         let object_server = connection.object_server();
         object_server
             .at(
                 paths::BASE,
                 Service {
                     store: store.clone(),
+                    auth: auth.clone(),
                 },
             )
             .await?;
         for collection in store.collections().await {
-            register_collection(object_server, store.clone(), &collection).await?;
+            register_collection(object_server, store.clone(), auth.clone(), &collection).await?;
         }
-        Ok(Self { store })
+        Ok(Self { store, auth })
     }
 }
 
 async fn register_collection(
     object_server: &ObjectServer,
     store: Arc<Store>,
+    auth: SharedBrokerAuth,
     id: &str,
 ) -> fdo::Result<()> {
     let collection = Collection {
         store: store.clone(),
+        auth: auth.clone(),
         id: id.to_string(),
     };
     let path = paths::collection(id).map_err(map_store_error)?;
@@ -54,7 +63,7 @@ async fn register_collection(
 
     let meta = store.collection(id).await.map_err(map_store_error)?;
     for item_id in meta.items.keys() {
-        add_item(object_server, store.clone(), id, item_id).await?;
+        add_item(object_server, store.clone(), auth.clone(), id, item_id).await?;
     }
     for alias in store.aliases_for(id).await {
         let alias_path = paths::alias(&alias).map_err(map_store_error)?;
@@ -63,6 +72,7 @@ async fn register_collection(
             if let Ok(path) = paths::alias_item(&alias, item_id) {
                 let item = Item {
                     store: store.clone(),
+                    auth: auth.clone(),
                     collection_id: id.to_string(),
                     item_id: item_id.clone(),
                 };
@@ -76,11 +86,13 @@ async fn register_collection(
 async fn add_item(
     object_server: &ObjectServer,
     store: Arc<Store>,
+    auth: SharedBrokerAuth,
     collection_id: &str,
     item_id: &str,
 ) -> fdo::Result<()> {
     let item = Item {
         store: store.clone(),
+        auth: auth.clone(),
         collection_id: collection_id.to_string(),
         item_id: item_id.to_string(),
     };
@@ -124,6 +136,7 @@ impl Service {
         #[zbus(object_server)] object_server: &ObjectServer,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<(Variant<'_>, OwnedObjectPath)> {
+        self.auth.authorize(Some(&header)).await?;
         let client: OwnedUniqueName = header
             .sender()
             .cloned()
@@ -159,9 +172,11 @@ impl Service {
         &self,
         properties: HashMap<String, OwnedValue>,
         alias: String,
+        #[zbus(header)] header: Header<'_>,
         #[zbus(object_server)] object_server: &ObjectServer,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<(OwnedObjectPath, OwnedObjectPath)> {
+        self.auth.authorize(Some(&header)).await?;
         let label = properties
             .get("org.freedesktop.Secret.Collection.Label")
             .and_then(|v| v.downcast_ref::<String>().ok());
@@ -171,7 +186,7 @@ impl Service {
             .create_collection(label, alias.clone())
             .await
             .map_err(map_store_error)?;
-        register_collection(object_server, self.store.clone(), &id).await?;
+        register_collection(object_server, self.store.clone(), self.auth.clone(), &id).await?;
         let path = paths::collection(&id).map_err(map_store_error)?;
         connection
             .emit_signal(
@@ -188,7 +203,9 @@ impl Service {
     async fn search_items(
         &self,
         attributes: HashMap<String, String>,
+        #[zbus(header)] header: Header<'_>,
     ) -> fdo::Result<(Vec<OwnedObjectPath>, Vec<OwnedObjectPath>)> {
+        self.auth.authorize(Some(&header)).await?;
         let attributes: std::collections::BTreeMap<String, String> =
             attributes.into_iter().collect();
         let items = self
@@ -204,7 +221,9 @@ impl Service {
     async fn unlock(
         &self,
         objects: Vec<OwnedObjectPath>,
+        #[zbus(header)] header: Header<'_>,
     ) -> std::result::Result<(Vec<OwnedObjectPath>, OwnedObjectPath), SecretError> {
+        self.auth.authorize(Some(&header)).await?;
         self.store.unlock().await.map_err(map_secret_store_error)?;
         Ok((objects, paths::empty()))
     }
@@ -212,12 +231,19 @@ impl Service {
     async fn lock(
         &self,
         objects: Vec<OwnedObjectPath>,
+        #[zbus(header)] header: Header<'_>,
     ) -> fdo::Result<(Vec<OwnedObjectPath>, OwnedObjectPath)> {
+        self.auth.authorize(Some(&header)).await?;
         self.store.lock();
         Ok((objects, paths::empty()))
     }
 
-    async fn change_lock(&self, _collection: OwnedObjectPath) -> fdo::Result<OwnedObjectPath> {
+    async fn change_lock(
+        &self,
+        _collection: OwnedObjectPath,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<OwnedObjectPath> {
+        self.auth.authorize(Some(&header)).await?;
         Ok(paths::empty())
     }
 
@@ -228,6 +254,7 @@ impl Service {
         #[zbus(header)] header: Header<'_>,
         #[zbus(object_server)] object_server: &ObjectServer,
     ) -> std::result::Result<HashMap<OwnedObjectPath, Secret>, SecretError> {
+        self.auth.authorize(Some(&header)).await?;
         let session = object_server
             .interface::<_, Session>(&session)
             .await
@@ -252,7 +279,12 @@ impl Service {
         Ok(out)
     }
 
-    async fn read_alias(&self, name: String) -> fdo::Result<OwnedObjectPath> {
+    async fn read_alias(
+        &self,
+        name: String,
+        #[zbus(header)] header: Header<'_>,
+    ) -> fdo::Result<OwnedObjectPath> {
+        self.auth.authorize(Some(&header)).await?;
         let Some(alias) = normalize_alias(&name) else {
             return Ok(paths::empty());
         };
@@ -266,8 +298,10 @@ impl Service {
         &self,
         name: String,
         collection: OwnedObjectPath,
+        #[zbus(header)] header: Header<'_>,
         #[zbus(object_server)] object_server: &ObjectServer,
     ) -> fdo::Result<()> {
+        self.auth.authorize(Some(&header)).await?;
         let Some(alias) = normalize_alias(&name) else {
             return Err(fdo::Error::InvalidArgs("empty alias".into()));
         };
@@ -302,6 +336,7 @@ impl Service {
         if let Some(id) = target {
             let collection = Collection {
                 store: self.store.clone(),
+                auth: self.auth.clone(),
                 id: id.clone(),
             };
             let alias_path = paths::alias(&alias).map_err(map_store_error)?;
@@ -310,6 +345,7 @@ impl Service {
                 for item in meta.items.keys() {
                     let item = Item {
                         store: self.store.clone(),
+                        auth: self.auth.clone(),
                         collection_id: id.clone(),
                         item_id: item.clone(),
                     };
@@ -323,13 +359,18 @@ impl Service {
     }
 
     #[zbus(property)]
-    async fn collections(&self) -> Vec<OwnedObjectPath> {
-        self.store
+    async fn collections(
+        &self,
+        #[zbus(header)] header: Option<Header<'_>>,
+    ) -> fdo::Result<Vec<OwnedObjectPath>> {
+        self.auth.authorize(header.as_ref()).await?;
+        Ok(self
+            .store
             .collections()
             .await
             .into_iter()
             .filter_map(|id| paths::collection(&id).ok())
-            .collect()
+            .collect())
     }
 }
 

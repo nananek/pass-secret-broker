@@ -59,6 +59,10 @@ enum Command {
         /// deployments omit it).
         #[arg(long)]
         die_with_parent: bool,
+        /// Broker PID for tests. Production reads the owner of
+        /// org.freedesktop.secrets from the session bus.
+        #[arg(long)]
+        broker_pid: Option<u32>,
         /// Provider command. Everything after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -133,8 +137,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             app,
             socket,
             die_with_parent,
+            broker_pid,
             command,
-        } => provider_run::run(app, socket, command, die_with_parent).await,
+        } => provider_run::run(app, socket, command, die_with_parent, broker_pid).await,
         Command::Check => {
             let config = Config::load(&paths.config_path)?;
             println!(
