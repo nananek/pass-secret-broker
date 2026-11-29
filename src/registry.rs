@@ -185,6 +185,15 @@ impl Registry {
         if !procfs::starttime_matches(pid, starttime) {
             return Ok(None);
         }
+        // The wrapper writes this entry for its own proxy. A recycled PID can
+        // keep a stale entry alive, so also require the target to run as the
+        // broker's effective UID before treating it as a caller.
+        let same_uid = matches!(procfs::uid(pid), Ok(uid) if uid == unsafe { libc::geteuid() });
+        if !same_uid {
+            return Err(Error::Registry(format!(
+                "pid {pid} is not running as this user"
+            )));
+        }
 
         Ok(Some(Entry {
             starttime,

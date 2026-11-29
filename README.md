@@ -154,7 +154,10 @@ trap 'pass-secret-broker unregister --pid "$proxy_pid"' EXIT
 ```
 
 registry は `$XDG_RUNTIME_DIR/pass-secret-broker/registry/` に 0700 で作られ、
-sandbox の `$XDG_RUNTIME_DIR` には bind しません。proxy 終了時の削除は
+**pass-secret-broker の runtime directory 全体** (`registry/`、`<app>.bus`、
+`<app>.bus.conf`) は sandbox の `$XDG_RUNTIME_DIR` には bind しません。
+registry だけを隠して private bus socket を残すと、app は provider に直接
+接続でき、broker の呼び出し元照合を迂回できます。proxy 終了時の削除は
 可能な範囲で行い、broker は `kill -0` 相当と starttime で古い entry を
 無視します。
 
