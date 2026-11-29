@@ -388,3 +388,29 @@
 - Limitation: `Unlock` は pinentry の完了まで待つため、broker の reply timeout
   (既定 120 秒) を超える PIN 入力は `NoReply` になる。`Lock` は表示上の状態
   だけで、agent の cache は残る。
+
+## ADR-024: provider の runtime directory と呼び出し元 UID を境界にする
+
+- Status: accepted
+- Decision:
+  - `$XDG_RUNTIME_DIR/pass-secret-broker/` 全体 (`registry/`、`<app>.bus`、
+    `<app>.bus.conf`) を sandbox の `$XDG_RUNTIME_DIR` に bind しない。
+  - registry の entry を受理する前に、対象 PID の effective UID が broker と
+    同じことを `/proc/<pid>/status` で確認する。
+  - `<app>.bus.conf` は symlink / FIFO を辿らず、古い path を unlink してから
+    `O_NOFOLLOW | O_EXCL` の 0600 regular file として作る。
+- Reason:
+  - provider は private bus の client を broker と認証していない。socket が
+    sandbox から見えると、app は別 app の provider に直接 `GetSecret` できる。
+    runtime directory を隠すことが現在の分離境界である。
+  - registry は wrapper が書くが、PID 再利用や別 UID の process を entry と
+    して受理しない。exe / cmdline 側と同じ UID 前提に揃える。
+  - runtime directory は app から書き込める構成もあり得る。provider-run が
+    symlink を辿ると、同じ UID の任意 file を上書きできる。
+- Limitation:
+  - 同一 UID の sandbox 外プロセスは引き続き対象外 (ADR-006 / ADR-009)。
+  - provider bus 自体の broker 認証は未実装。socketpair や peer credential で
+    broker を特定する変更は別途行う。
+- Tests:
+  - `Registry::lookup` は別 UID の PID を拒否する。
+  - `provider_run::tests::bus_config_write_does_not_follow_a_symlink`。

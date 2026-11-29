@@ -69,7 +69,10 @@ $XDG_RUNTIME_DIR/pass-secret-broker/registry/<pid>
 
 - `<pid>` は `xdg-dbus-proxy` の PID。
 - `<starttime>` は `/proc/<pid>/stat` の starttime。
-- registry dir は sandbox の `$XDG_RUNTIME_DIR` には bind しない。
+- `$XDG_RUNTIME_DIR/pass-secret-broker/` 全体 (`registry/`、`<app>.bus`、
+  `<app>.bus.conf`) は sandbox の `$XDG_RUNTIME_DIR` には bind しない。
+  registry だけを隠して private bus socket を残すと、app は provider に
+  直接接続できる。
 - proxy 終了時の削除は best-effort。broker は starttime で stale entry を
   無視する。
 - entry の読み込みは `O_NOFOLLOW`、regular file、owner、サイズ上限、
