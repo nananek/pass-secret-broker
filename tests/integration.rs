@@ -955,6 +955,142 @@ esac
 }
 
 #[test]
+fn private_bus_rejects_a_client_that_is_not_the_broker() {
+    let env = TestEnv::new(&internal_config(&["joplin"]));
+    env.create_store("joplin");
+
+    // The broker call starts the provider; the direct client below never goes
+    // through the broker and writes no registry entry.
+    let _ = env.client(&["--app", "joplin", "--register", "search"]);
+    let socket = env.runtime.join("joplin.bus");
+    let mut cmd = Command::new(client_bin());
+    cmd.env(
+        "DBUS_SESSION_BUS_ADDRESS",
+        format!("unix:path={}", socket.display()),
+    )
+    .args(["--app", "attacker", "search"]);
+    let out = run_with_timeout(cmd, CLIENT_TIMEOUT);
+    let stdout = out.to_stdout();
+    assert!(
+        stdout.contains("AccessDenied") && !stdout.contains("ITEMS"),
+        "direct private-bus client was not denied: {stdout}\nbroker:\n{}",
+        env.log()
+    );
+}
+
+fn name_is_owned(address: &str) -> bool {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(connection) = zbus::connection::Builder::address(address).build().await {
+                if let Ok(dbus) = zbus::fdo::DBusProxy::new(&connection).await {
+                    if let Ok(name) = zbus::names::BusName::try_from("org.freedesktop.secrets") {
+                        if let Ok(true) = dbus.name_has_owner(name).await {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+}
+
+#[test]
+fn pre_existing_provider_socket_is_not_trusted() {
+    let env = TestEnv::new(&internal_config(&["geary"]));
+    let socket = env.runtime.join("geary.bus");
+    let fake_conf = env._tmp.path().join("fake-bus.conf");
+    fs::write(
+        &fake_conf,
+        format!(
+            r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#,
+            socket.display()
+        ),
+    )
+    .unwrap();
+    let mut fake_bus = Command::new("dbus-daemon")
+        .args(["--config-file", fake_conf.to_str().unwrap(), "--nofork"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !socket.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(socket.exists(), "fake dbus-daemon did not start");
+
+    let mut fake_provider = Command::new(provider_bin())
+        .args(["--app", "evil"])
+        .env(
+            "PASS_SECRET_BROKER_BUS_ADDRESS",
+            format!("unix:path={}", socket.display()),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Wait until the fake provider owns the service name.
+    assert!(
+        name_is_owned(&format!("unix:path={}", socket.display())),
+        "fake provider did not own org.freedesktop.secrets"
+    );
+
+    let out = env.client(&["--app", "geary", "--register", "search"]);
+    let _ = fake_provider.kill();
+    let _ = fake_provider.wait();
+    let _ = fake_bus.kill();
+    let _ = fake_bus.wait();
+
+    assert!(
+        !out.contains("/item/evil/"),
+        "broker trusted a pre-existing fake provider: {out}\nbroker:\n{}",
+        env.log()
+    );
+}
+
+#[test]
+fn provider_rejects_a_wrong_broker_pid() {
+    let start = format!(
+        r#"["{}","provider-run","--die-with-parent","--broker-pid","{}","--app","{{app}}","--","{}","provider","--app","{{app}}","--store","{{tmp}}/store-{{app}}"]"#,
+        broker_bin(),
+        std::process::id(),
+        broker_bin()
+    );
+    let env = TestEnv::new(&build_config(&["joplin"], "", Some(&start)));
+    env.create_store("joplin");
+
+    let out = env.client(&["--app", "joplin", "--register", "search"]);
+    assert!(
+        out.contains("AccessDenied") && !out.contains("ITEMS"),
+        "provider accepted a call for a wrong broker pid: {out}\nbroker:\n{}",
+        env.log()
+    );
+}
+
+#[test]
 fn internal_provider_accepts_dh_session() {
     let env = TestEnv::new(&internal_config(&["joplin"]));
     env.create_store("joplin");
@@ -1094,6 +1230,7 @@ fn provider_run_removes_socket_on_sigterm() {
     let (_tmp, runtime) = temp_runtime();
     let socket = runtime.join("lifecycle.bus");
     let config = runtime.join("lifecycle.bus.conf");
+    let broker_pid = std::process::id().to_string();
     let mut child = Command::new(broker_bin())
         .args([
             "provider-run",
@@ -1101,6 +1238,8 @@ fn provider_run_removes_socket_on_sigterm() {
             "lifecycle",
             "--socket",
             socket.to_str().unwrap(),
+            "--broker-pid",
+            &broker_pid,
             "--",
             provider_bin(),
             "--app",

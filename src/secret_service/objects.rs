@@ -7,6 +7,7 @@ use zbus::{
 
 use crate::{
     secret_service::{
+        auth::SharedBrokerAuth,
         map_secret_store_error, paths,
         session::{map_store_error, Session},
         transfer::Secret,
@@ -18,12 +19,14 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct Collection {
     pub store: Arc<Store>,
+    pub auth: SharedBrokerAuth,
     pub id: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct Item {
     pub store: Arc<Store>,
+    pub auth: SharedBrokerAuth,
     pub collection_id: String,
     pub item_id: String,
 }
@@ -44,6 +47,7 @@ impl Collection {
     ) -> fdo::Result<()> {
         let item = Item {
             store: self.store.clone(),
+            auth: self.auth.clone(),
             collection_id: self.id.clone(),
             item_id: item_id.to_string(),
         };
@@ -100,6 +104,7 @@ impl Collection {
         #[zbus(object_server)] object_server: &ObjectServer,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<(OwnedObjectPath, OwnedObjectPath)> {
+        self.auth.authorize(Some(&header)).await?;
         let session = object_server
             .interface::<_, Session>(&secret.session)
             .await
@@ -148,7 +153,9 @@ impl Collection {
     async fn search_items(
         &self,
         attributes: HashMap<String, String>,
+        #[zbus(header)] header: Header<'_>,
     ) -> fdo::Result<Vec<OwnedObjectPath>> {
+        self.auth.authorize(Some(&header)).await?;
         let attributes: std::collections::BTreeMap<String, String> =
             attributes.into_iter().collect();
         let ids = self.store.search(&attributes).await;
@@ -161,9 +168,11 @@ impl Collection {
 
     async fn delete(
         &self,
+        #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
         #[zbus(object_server)] object_server: &ObjectServer,
     ) -> fdo::Result<OwnedObjectPath> {
+        self.auth.authorize(Some(&header)).await?;
         let collection = self
             .store
             .collection(&self.id)
@@ -207,7 +216,8 @@ impl Collection {
     }
 
     #[zbus(property)]
-    async fn label(&self) -> fdo::Result<String> {
+    async fn label(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<String> {
+        self.auth.authorize(header.as_ref()).await?;
         Ok(self
             .store
             .collection(&self.id)
@@ -217,7 +227,12 @@ impl Collection {
     }
 
     #[zbus(property)]
-    async fn set_label(&self, label: String) -> fdo::Result<()> {
+    async fn set_label(
+        &self,
+        label: String,
+        #[zbus(header)] header: Option<Header<'_>>,
+    ) -> fdo::Result<()> {
+        self.auth.authorize(header.as_ref()).await?;
         self.store
             .set_collection_label(&self.id, label)
             .await
@@ -225,12 +240,14 @@ impl Collection {
     }
 
     #[zbus(property)]
-    async fn locked(&self) -> bool {
-        self.store.is_locked()
+    async fn locked(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<bool> {
+        self.auth.authorize(header.as_ref()).await?;
+        Ok(self.store.is_locked())
     }
 
     #[zbus(property)]
-    async fn created(&self) -> fdo::Result<u64> {
+    async fn created(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<u64> {
+        self.auth.authorize(header.as_ref()).await?;
         Ok(self
             .store
             .collection(&self.id)
@@ -240,7 +257,8 @@ impl Collection {
     }
 
     #[zbus(property)]
-    async fn modified(&self) -> fdo::Result<u64> {
+    async fn modified(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<u64> {
+        self.auth.authorize(header.as_ref()).await?;
         Ok(self
             .store
             .collection(&self.id)
@@ -250,7 +268,11 @@ impl Collection {
     }
 
     #[zbus(property)]
-    async fn items(&self) -> fdo::Result<Vec<OwnedObjectPath>> {
+    async fn items(
+        &self,
+        #[zbus(header)] header: Option<Header<'_>>,
+    ) -> fdo::Result<Vec<OwnedObjectPath>> {
+        self.auth.authorize(header.as_ref()).await?;
         Ok(self
             .store
             .collection(&self.id)
@@ -271,6 +293,7 @@ impl Item {
         #[zbus(header)] header: Header<'_>,
         #[zbus(object_server)] object_server: &ObjectServer,
     ) -> std::result::Result<(Secret,), SecretError> {
+        self.auth.authorize(Some(&header)).await?;
         let session = object_server
             .interface::<_, Session>(&session)
             .await
@@ -292,6 +315,7 @@ impl Item {
         #[zbus(object_server)] object_server: &ObjectServer,
         #[zbus(connection)] connection: &Connection,
     ) -> fdo::Result<()> {
+        self.auth.authorize(Some(&header)).await?;
         let session = object_server
             .interface::<_, Session>(&secret.session)
             .await
@@ -318,15 +342,18 @@ impl Item {
 
     async fn delete(
         &self,
+        #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
         #[zbus(object_server)] object_server: &ObjectServer,
     ) -> fdo::Result<OwnedObjectPath> {
+        self.auth.authorize(Some(&header)).await?;
         self.store
             .delete_item(&self.collection_id, &self.item_id)
             .await
             .map_err(map_store_error)?;
         let collection = Collection {
             store: self.store.clone(),
+            auth: self.auth.clone(),
             id: self.collection_id.clone(),
         };
         let _ = collection
@@ -347,7 +374,8 @@ impl Item {
     }
 
     #[zbus(property)]
-    async fn label(&self) -> fdo::Result<String> {
+    async fn label(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<String> {
+        self.auth.authorize(header.as_ref()).await?;
         Ok(self
             .store
             .item(&self.collection_id, &self.item_id)
@@ -357,7 +385,12 @@ impl Item {
     }
 
     #[zbus(property)]
-    async fn set_label(&self, label: String) -> fdo::Result<()> {
+    async fn set_label(
+        &self,
+        label: String,
+        #[zbus(header)] header: Option<Header<'_>>,
+    ) -> fdo::Result<()> {
+        self.auth.authorize(header.as_ref()).await?;
         self.store
             .set_item_label(&self.collection_id, &self.item_id, label)
             .await
@@ -365,7 +398,11 @@ impl Item {
     }
 
     #[zbus(property)]
-    async fn attributes(&self) -> fdo::Result<HashMap<String, String>> {
+    async fn attributes(
+        &self,
+        #[zbus(header)] header: Option<Header<'_>>,
+    ) -> fdo::Result<HashMap<String, String>> {
+        self.auth.authorize(header.as_ref()).await?;
         Ok(self
             .store
             .item(&self.collection_id, &self.item_id)
@@ -377,7 +414,12 @@ impl Item {
     }
 
     #[zbus(property)]
-    async fn set_attributes(&self, attributes: HashMap<String, String>) -> fdo::Result<()> {
+    async fn set_attributes(
+        &self,
+        attributes: HashMap<String, String>,
+        #[zbus(header)] header: Option<Header<'_>>,
+    ) -> fdo::Result<()> {
+        self.auth.authorize(header.as_ref()).await?;
         self.store
             .set_item_attributes(
                 &self.collection_id,
@@ -389,12 +431,14 @@ impl Item {
     }
 
     #[zbus(property)]
-    async fn locked(&self) -> bool {
-        self.store.is_locked()
+    async fn locked(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<bool> {
+        self.auth.authorize(header.as_ref()).await?;
+        Ok(self.store.is_locked())
     }
 
     #[zbus(property)]
-    async fn created(&self) -> fdo::Result<u64> {
+    async fn created(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<u64> {
+        self.auth.authorize(header.as_ref()).await?;
         Ok(self
             .store
             .item(&self.collection_id, &self.item_id)
@@ -404,7 +448,8 @@ impl Item {
     }
 
     #[zbus(property)]
-    async fn modified(&self) -> fdo::Result<u64> {
+    async fn modified(&self, #[zbus(header)] header: Option<Header<'_>>) -> fdo::Result<u64> {
+        self.auth.authorize(header.as_ref()).await?;
         Ok(self
             .store
             .item(&self.collection_id, &self.item_id)

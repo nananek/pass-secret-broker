@@ -399,18 +399,28 @@
     同じことを `/proc/<pid>/status` で確認する。
   - `<app>.bus.conf` は symlink / FIFO を辿らず、古い path を unlink してから
     `O_NOFOLLOW | O_EXCL` の 0600 regular file として作る。
+  - `provider-run` は session bus の `org.freedesktop.secrets` 所有者 PID を
+    provider に渡し、provider は private bus の sender PID と starttime を
+    照合する。private bus の eavesdrop と `BecomeMonitor` は拒否する。
+  - broker は `provider.start_command` を先に実行し、起動前に存在した socket
+    へ接続しない。起動できた provider の socket だけを待つ。
 - Reason:
-  - provider は private bus の client を broker と認証していない。socket が
-    sandbox から見えると、app は別 app の provider に直接 `GetSecret` できる。
-    runtime directory を隠すことが現在の分離境界である。
+  - private bus socket が sandbox から見えると、app は provider に直接
+    `GetSecret` できる。ただし broker は session bus の `org.freedesktop.secrets`
+    を所有しており、同じ UID の app はその owner にはなれない。owner PID を
+    照合すれば、パスや UID では区別できない直接接続を拒否できる。
   - registry は wrapper が書くが、PID 再利用や別 UID の process を entry と
     して受理しない。exe / cmdline 側と同じ UID 前提に揃える。
   - runtime directory は app から書き込める構成もあり得る。provider-run が
     symlink を辿ると、同じ UID の任意 file を上書きできる。
 - Limitation:
   - 同一 UID の sandbox 外プロセスは引き続き対象外 (ADR-006 / ADR-009)。
-  - provider bus 自体の broker 認証は未実装。socketpair や peer credential で
-    broker を特定する変更は別途行う。
+  - broker から見た provider の name owner 検証は未実装。起動後に provider
+    socket を同じ UID が差し替える競合までは防げない。runtime directory を
+    sandbox から隠す運用を併用する。
 - Tests:
   - `Registry::lookup` は別 UID の PID を拒否する。
   - `provider_run::tests::bus_config_write_does_not_follow_a_symlink`。
+  - `private_bus_rejects_a_client_that_is_not_the_broker`。
+  - `provider_rejects_a_wrong_broker_pid`。
+  - `pre_existing_provider_socket_is_not_trusted`。

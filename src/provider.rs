@@ -255,17 +255,9 @@ impl Providers {
     async fn connect_or_start(&self, app: &str) -> Result<Provider> {
         let socket = self.paths.socket_path(app);
 
-        if let Ok(connection) = connect_ready(&socket).await {
-            return Provider::new(
-                app.to_string(),
-                connection,
-                self.broker.clone(),
-                self.config.limits.max_pending_replies,
-                self.config.reply_timeout(),
-            )
-            .await;
-        }
-
+        // Start (or confirm) the provider before connecting. A socket that
+        // already existed when this call began could be a same-UID fake bus;
+        // only a provider started by our configured command is trusted.
         let command = self.config.start_command(app);
         debug!("starting provider for '{app}': {:?}", command);
         let mut child = tokio::process::Command::new(&command[0])

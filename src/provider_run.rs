@@ -12,8 +12,13 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tracing::{debug, info, warn};
+use zbus::{fdo::DBusProxy, names::BusName};
 
-use crate::{paths::Paths, validate_app_id, Error, Result};
+use crate::{
+    paths::Paths,
+    secret_service::{BROKER_PID_ENV, WELL_KNOWN_NAME},
+    validate_app_id, Error, Result,
+};
 
 const BUS_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -27,6 +32,7 @@ pub async fn run(
     socket: Option<PathBuf>,
     command: Vec<String>,
     die_with_parent: bool,
+    broker_pid: Option<u32>,
 ) -> Result<i32> {
     validate_app_id(&app)?;
     if die_with_parent {
@@ -76,6 +82,25 @@ pub async fn run(
     }
     info!("private bus for '{app}' is ready at {}", socket.display());
 
+    let broker_pid = match broker_pid {
+        Some(pid) if pid > 0 => pid,
+        Some(_) => {
+            let _ = daemon.kill().await;
+            cleanup(&socket, &config_path);
+            return Err(Error::Config(
+                "--broker-pid must be greater than zero".into(),
+            ));
+        }
+        None => match session_broker_pid().await {
+            Ok(pid) => pid,
+            Err(e) => {
+                let _ = daemon.kill().await;
+                cleanup(&socket, &config_path);
+                return Err(e);
+            }
+        },
+    };
+
     let address = format!("unix:path={}", socket.display());
     let mut child = match Command::new(&command[0])
         .args(&command[1..])
@@ -83,6 +108,7 @@ pub async fn run(
         // child, and pinentry-gnome3 must talk to the real session bus even
         // though the provider itself uses the private one.
         .env(crate::secret_service::PRIVATE_BUS_ENV, &address)
+        .env(BROKER_PID_ENV, broker_pid.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -155,6 +181,39 @@ fn install_parent_death_signal() -> Result<()> {
     Ok(())
 }
 
+/// Returns the PID of the current `org.freedesktop.secrets` owner.
+///
+/// This is the authority for the provider authentication: a sandboxed app can
+/// reach the private bus socket, but it cannot become the owner of the service
+/// name on the session bus while the broker is running.
+async fn session_broker_pid() -> Result<u32> {
+    let connection = timeout(Duration::from_secs(3), zbus::Connection::session())
+        .await
+        .map_err(|_| Error::Provider("timed out connecting to the session bus".into()))?
+        .map_err(|e| Error::Provider(format!("cannot connect to the session bus: {e}")))?;
+    let dbus = DBusProxy::new(&connection).await?;
+    let name = BusName::try_from(WELL_KNOWN_NAME)
+        .map_err(|e| Error::Internal(format!("invalid service name: {e}")))?;
+    let owner = dbus.get_name_owner(name).await.map_err(|e| {
+        Error::Provider(format!(
+            "cannot find the secret broker on the session bus: {e}"
+        ))
+    })?;
+    let owner = BusName::try_from(owner.as_str())
+        .map_err(|e| Error::Internal(format!("invalid broker unique name: {e}")))?;
+    let pid = dbus
+        .get_connection_unix_process_id(owner)
+        .await
+        .map_err(|e| Error::Provider(format!("cannot read the broker pid: {e}")))?;
+    if pid == 0 {
+        return Err(Error::Provider(
+            "the session bus returned broker pid 0".into(),
+        ));
+    }
+    debug!("session broker pid is {pid}");
+    Ok(pid)
+}
+
 async fn remove_stale_socket(socket: &Path) -> Result<()> {
     match std::fs::symlink_metadata(socket) {
         Ok(meta) => {
@@ -188,9 +247,10 @@ fn write_bus_config(path: &Path, socket: &Path) -> Result<()> {
   <listen>unix:path={socket}</listen>
   <auth>EXTERNAL</auth>
   <policy context="default">
-    <allow send_destination="*" eavesdrop="true"/>
-    <allow eavesdrop="true"/>
-    <allow own="*"/>
+    <allow send_destination="*"/>
+    <allow own="org.freedesktop.secrets"/>
+    <allow eavesdrop="false"/>
+    <deny send_destination="org.freedesktop.DBus" send_interface="org.freedesktop.DBus.Monitoring"/>
   </policy>
 </busconfig>
 "#

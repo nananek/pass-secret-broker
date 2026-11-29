@@ -49,8 +49,10 @@ app (bwrap)
   app に解決して、app 専用 provider の private bus に raw message を転送する。
 - provider は app ごとに 1 プロセス。private `dbus-daemon` 上でだけ
   `org.freedesktop.secrets` を所有する。
-- provider は broker だけを client とする。app の D-Bus 接続が直接
-  provider に届くことはない。
+- provider は private bus の client を broker と認証する。provider-run は
+  session bus の `org.freedesktop.secrets` 所有者 PID を読み、provider は
+  method call の sender PID と starttime を照合する。app の D-Bus 接続が
+  直接 provider に届いても `AccessDenied` になる。
 - store は app ごとに分ける。provider 間でファイルを共有しない。
 
 ## 4. 呼び出し元の特定
@@ -133,9 +135,11 @@ broker は D-Bus の sender unique name から
 
 ### 5.1 provider の起動
 
-- socket が無ければ config の `provider.start_command` (既定:
-  `systemctl --user start pass-secret-provider@<app>.service`) を実行する。
-- socket と `org.freedesktop.secrets` の name owner が現れるまで待つ。
+- config の `provider.start_command` (既定:
+  `systemctl --user start pass-secret-provider@<app>.service`) を先に実行する。
+  既に存在する socket を先に信用して接続しない。
+- start command が成功した後、socket と `org.freedesktop.secrets` の name owner
+  が現れるまで待つ。
 - provider が途中で停止したら、次の call で再接続・再起動を 1 回試みる。
 - 失敗時に旧共有 store や別 app の provider に fallback しない。
 
@@ -157,6 +161,11 @@ pass-secret-provider@.service
   に起動し、`PASS_SECRET_BROKER_BUS_ADDRESS` を設定して provider を
   supervise する。`DBUS_SESSION_BUS_ADDRESS` は変更しない。provider が起動する
   gpg の pinentry は desktop の session bus を使う必要があるため。
+- `provider-run` は session bus の `org.freedesktop.secrets` 所有者 PID を読み、
+  `PASS_SECRET_BROKER_BROKER_PID` として provider に渡す。テスト用に
+  `--broker-pid` で上書きできる。provider は private bus の sender PID と
+  starttime を照合し、broker 以外の method call を `AccessDenied` にする。
+- private bus の policy は `BecomeMonitor` と eavesdrop を拒否する。
 - provider は private bus の `org.freedesktop.secrets` を所有する。
 - provider は store root を `--store` で受け取る。既定値は
   `~/.password-store/secret-service/<app-id>`。
@@ -426,6 +435,10 @@ max_concurrent_calls = 128
 - provider の `CreateCollection` / `CreateItem` の label はパスに使わない。
   絶対 path、`..`、symlink、NUL を含む入力は拒否する。
 - registry は sandbox から見えない。app が別 app ID を偽装できない。
+- provider は private bus の sender PID を session bus の
+  `org.freedesktop.secrets` 所有者と照合する。直接接続した app は
+  `AccessDenied` になり、store を読めない。private bus の eavesdrop と
+  `BecomeMonitor` も拒否する。
 - provider 起動失敗・停止時は deny。共有 store に fallback しない。
 - broker は name を他 connection に譲らず、既存 owner から奪わない。
 - session の sender 確認を復号より前に置く。他人の session path で
@@ -438,6 +451,9 @@ max_concurrent_calls = 128
 
 - 同一 UID の unsandboxed プロセス。pass store / registry / config を
   読める時点で別の脅威として扱う。
+- broker から見た provider の name owner 検証。provider socket を同じ UID が
+  差し替えられる構成では、起動競合で偽 provider に新しい secret を渡し得る。
+  runtime directory を sandbox から隠す運用を併用する。
 - root / kernel / gpg-agent の侵害、GPG 鍵そのもの。
 - provider のメモリ上の secret。
 - app が自分の store 内で行うこと (同じ app の複数プロセスは同居)。
@@ -533,6 +549,10 @@ rollback は旧 `pass-secret-service.service` を session bus の owner に
   cmdline は読める)
 - exe が読める client では argv[0] の偽装で `[[direct]]` を通過しない
 - provider / broker 再起動後の再試行
+- private bus に直接接続した未登録 client の `SearchItems` / property 取得が
+  `AccessDenied` になる。eavesdrop で secret を観測できない
+- `--broker-pid` に broker 以外を指定した provider が method call を拒否する
+- 起動前に存在する偽 provider socket を broker が信用しない
 - locked store の `Locked=true`、`GetSecret` の `IsLocked`、`Unlock` による
   pinentry 起動
 - `provider-run` の SIGTERM 後 socket cleanup
