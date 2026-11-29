@@ -156,8 +156,10 @@ trap 'pass-secret-broker unregister --pid "$proxy_pid"' EXIT
 registry は `$XDG_RUNTIME_DIR/pass-secret-broker/registry/` に 0700 で作られ、
 **pass-secret-broker の runtime directory 全体** (`registry/`、`<app>.bus`、
 `<app>.bus.conf`) は sandbox の `$XDG_RUNTIME_DIR` には bind しません。
-registry だけを隠して private bus socket を残すと、app は provider に直接
-接続でき、broker の呼び出し元照合を迂回できます。proxy 終了時の削除は
+registry だけを隠して private bus socket を残しても、provider は private bus
+の呼び出し元が broker かを検証するため、app は別 app の store を読めません。
+それでも runtime directory を隠すのは、provider の起動競合や将来の認証漏れに
+対する防御です。proxy 終了時の削除は
 可能な範囲で行い、broker は `kill -0` 相当と starttime で古い entry を
 無視します。
 
@@ -271,6 +273,10 @@ systemctl --user enable --now pass-secret-service.service
 - アプリ A がアプリ B の item path を推測して `GetSecret` しても、broker は
   A の provider にしか転送しません。B の store には到達しません。
 - registry は sandbox から見えません。アプリは別のアプリ ID を偽装できません。
+- provider は private bus の method call ごとに、送信元 PID が session bus の
+  `org.freedesktop.secrets` 所有者と一致することを確認します。直接接続した
+  client は `AccessDenied` になり、store を読めません。private bus の
+  eavesdrop と `BecomeMonitor` も拒否します。
 - provider の起動に失敗したときや停止したときは拒否します。共有 store への
   フォールバックはしません。
 - broker は name を他の connection に譲らず、既存の name 所有者から
