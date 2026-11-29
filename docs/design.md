@@ -135,9 +135,11 @@ broker は D-Bus の sender unique name から
 
 ### 5.1 provider の起動
 
-- socket が無ければ config の `provider.start_command` (既定:
-  `systemctl --user start pass-secret-provider@<app>.service`) を実行する。
-- socket と `org.freedesktop.secrets` の name owner が現れるまで待つ。
+- config の `provider.start_command` (既定:
+  `systemctl --user start pass-secret-provider@<app>.service`) を先に実行する。
+  既に存在する socket を先に信用して接続しない。
+- start command が成功した後、socket と `org.freedesktop.secrets` の name owner
+  が現れるまで待つ。
 - provider が途中で停止したら、次の call で再接続・再起動を 1 回試みる。
 - 失敗時に旧共有 store や別 app の provider に fallback しない。
 
@@ -550,6 +552,7 @@ rollback は旧 `pass-secret-service.service` を session bus の owner に
 - private bus に直接接続した未登録 client の `SearchItems` / property 取得が
   `AccessDenied` になる。eavesdrop で secret を観測できない
 - `--broker-pid` に broker 以外を指定した provider が method call を拒否する
+- 起動前に存在する偽 provider socket を broker が信用しない
 - locked store の `Locked=true`、`GetSecret` の `IsLocked`、`Unlock` による
   pinentry 起動
 - `provider-run` の SIGTERM 後 socket cleanup

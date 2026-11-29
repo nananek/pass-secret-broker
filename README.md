@@ -277,6 +277,8 @@ systemctl --user enable --now pass-secret-service.service
   `org.freedesktop.secrets` 所有者と一致することを確認します。直接接続した
   client は `AccessDenied` になり、store を読めません。private bus の
   eavesdrop と `BecomeMonitor` も拒否します。
+- broker は provider の起動コマンドを先に実行し、起動前に存在した socket を
+  信用しません。同じ UID が置いた偽 provider の socket には接続しません。
 - provider の起動に失敗したときや停止したときは拒否します。共有 store への
   フォールバックはしません。
 - broker は name を他の connection に譲らず、既存の name 所有者から
