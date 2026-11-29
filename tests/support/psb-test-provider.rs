@@ -183,7 +183,11 @@ mod imp {
 
     async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let app = args.app;
-        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")?;
+        // provider-run points the provider at its private bus explicitly and
+        // leaves DBUS_SESSION_BUS_ADDRESS on the desktop session bus so that
+        // pinentry can still reach the desktop.
+        let address = std::env::var("PASS_SECRET_BROKER_BUS_ADDRESS")
+            .or_else(|_| std::env::var("DBUS_SESSION_BUS_ADDRESS"))?;
         let item = OwnedObjectPath::try_from(format!("/item/{app}/1"))?;
         let session = OwnedObjectPath::try_from("/org/freedesktop/secrets/session/1")?;
 

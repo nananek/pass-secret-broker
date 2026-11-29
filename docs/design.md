@@ -23,7 +23,8 @@ provider から app B の store を作れることをレビューで確認した
   config を読める時点で、別の脅威として扱う。
 - Secret Service の完全な仕様実装はしない。libsecret / keytar が使う範囲を
   実装し、未対応は明示的な D-Bus error にする。
-- Prompt / Lock の対話 UI は初期実装では作らない。
+- Prompt の対話 UI は初期実装では作らない。`Unlock` は pinentry を同期的に
+  待つ。
 
 ## 3. 全体構成
 
@@ -150,7 +151,9 @@ pass-secret-provider@.service
 ```
 
 - `provider-run` が private `dbus-daemon` を `%t/pass-secret-broker/%i.bus`
-  に起動し、`DBUS_SESSION_BUS_ADDRESS` を設定して provider を supervise する。
+  に起動し、`PASS_SECRET_BROKER_BUS_ADDRESS` を設定して provider を
+  supervise する。`DBUS_SESSION_BUS_ADDRESS` は変更しない。provider が起動する
+  gpg の pinentry は desktop の session bus を使う必要があるため。
 - provider は private bus の `org.freedesktop.secrets` を所有する。
 - provider は store root を `--store` で受け取る。既定値は
   `~/.password-store/secret-service/<app-id>`。
@@ -281,8 +284,14 @@ store root の directory fd を起点にした `openat` 系で行う。
 方針:
 
 - Prompt は作らない。prompt が不要な操作は `/` を返す。
-- Lock / Unlock は no-op。`Locked` は常に `false`。`Lock` は空配列と `/`、
-  `Unlock` は渡された object と `/` を返す。
+- store は起動直後 locked。collection / item の `Locked` は store の状態を
+  返す。
+- `Unlock` は渡された object に対して gpg 復号を 1 回実行し、pinentry が
+  PIN を要求するのを待つ。成功したら `Locked=false` にして object と `/` を
+  返す。pinentry が使えない / PIN が拒否された / カードが無い場合は
+  `org.freedesktop.Secret.Error.IsLocked`。
+- `Lock` は store を locked と記録し、object と `/` を返す。gpg-agent の
+  cached passphrase は消さないため、次の復号は PIN なしで成功しうる。
 - `SearchItems` の attributes が空の場合は全 item を返す。
 - `GetSecrets` は指定された item を map に含める。存在しない item は
   `NoSuchObject`。session が不正なら `NoSession`。
@@ -329,6 +338,9 @@ store root の directory fd を起点にした `openat` 系で行う。
 - 復号:
   - `gpg --decrypt` の stdin に `.gpg` の内容を渡す。
   - pinentry / gpg-agent はユーザーの既存設定を使う。
+  - 復号失敗が pinentry 不在、`Inappropriate ioctl`、PIN / passphrase の
+    拒否、secret key 不在に由来する場合は `IsLocked` として扱う。それ以外の
+    GPG error は generic な failure にする。
 - `gpg` の stderr は最大 8 KiB を error に含める。secret の平文は log に
   出さない。
 - 平文 buffer は `zeroize` する。
@@ -416,6 +428,8 @@ max_concurrent_calls = 128
 - session の sender 確認を復号より前に置く。他人の session path で
   pinentry や通知を誘発しない。
 - metadata が壊れた場合は fail-closed。壊れた store を空で上書きしない。
+- PIN 未入力で復号できない secret は `IsLocked` を返す。空の secret として
+  client に渡さない。
 
 ### 守らない
 
@@ -424,7 +438,7 @@ max_concurrent_calls = 128
 - root / kernel / gpg-agent の侵害、GPG 鍵そのもの。
 - provider のメモリ上の secret。
 - app が自分の store 内で行うこと (同じ app の複数プロセスは同居)。
-- Secret Service の Prompt / Lock の対話 UI。
+- Secret Service の Prompt の対話 UI。
 - metadata (label / attributes) の秘匿。secret 本体だけを暗号化する。
 
 ### 監査
@@ -454,6 +468,7 @@ max_concurrent_calls = 128
 | store が無い / symlink / 所有者違い | provider 起動失敗。broker は `ServiceUnknown` |
 | metadata が壊れている | provider 起動失敗。空 store で上書きしない |
 | 不正な label / ID / IV / pubkey | `InvalidArgs`。ファイルを作らない |
+| store が locked で復号に失敗 | `org.freedesktop.Secret.Error.IsLocked`。空の secret は返さない |
 | GPG が失敗 / timeout | D-Bus error。既存 item を変更しない |
 | broker が停止する | provider も `BindsTo` で停止。fallback しない |
 | broker 再起動 | registry は残る。provider は再起動 |
@@ -515,6 +530,8 @@ rollback は旧 `pass-secret-service.service` を session bus の owner に
   cmdline は読める)
 - exe が読める client では argv[0] の偽装で `[[direct]]` を通過しない
 - provider / broker 再起動後の再試行
+- locked store の `Locked=true`、`GetSecret` の `IsLocked`、`Unlock` による
+  pinentry 起動
 - `provider-run` の SIGTERM 後 socket cleanup
 - systemd user manager の sandbox 内の broker から、sandbox 外の client を
   `[[direct]]` で解決する。CI で unprivileged user namespace を作れない
@@ -531,7 +548,7 @@ provider の API に合わせて移植する。外部 provider の commit
 - metadata を暗号化するか。初期実装では平文 + 0600。
 - collection ごとの `.gpg-id` を許すか。初期実装は store root の 1 つ。
 - GPG の追加オプションを config で許すか。初期実装はなし。
-- Prompt / Lock の対話 UI を将来入れるか。
+- Prompt の対話 UI を将来入れるか。
 - item の最大サイズ / 最大件数。初期値は 1 MiB / collection 4096 件。
 - 旧 store の自動 import は作らない。
 - 通知は実装しない。`last-accessor` は provider が元アプリを特定できないため

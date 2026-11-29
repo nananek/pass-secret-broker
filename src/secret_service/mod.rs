@@ -12,11 +12,42 @@ use zbus::{connection::Builder, fdo::RequestNameFlags, names::WellKnownName};
 use crate::{store::Store, validate_app_id, Error, Result};
 
 pub const WELL_KNOWN_NAME: &str = "org.freedesktop.secrets";
+pub const PRIVATE_BUS_ENV: &str = "PASS_SECRET_BROKER_BUS_ADDRESS";
+
+/// Secret Service has its own error domain. In particular `IsLocked` tells a
+/// client that the item exists but its key still needs the PGP card PIN;
+/// returning a generic failure makes clients silently fall back to an empty
+/// password.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.Secret.Error")]
+pub enum SecretError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    IsLocked(String),
+}
+
+impl From<zbus::fdo::Error> for SecretError {
+    fn from(error: zbus::fdo::Error) -> Self {
+        Self::ZBus(error.into())
+    }
+}
+
+pub fn map_secret_store_error(error: Error) -> SecretError {
+    match error {
+        Error::Locked(message) => SecretError::IsLocked(message),
+        other => SecretError::ZBus(session::map_store_error(other).into()),
+    }
+}
 
 pub async fn run(app: String, store_path: PathBuf) -> Result<()> {
     validate_app_id(&app)?;
     let store = Arc::new(Store::open(store_path)?);
-    let connection = Builder::session().build().await?;
+    // provider-run keeps DBUS_SESSION_BUS_ADDRESS on the real session bus so
+    // that pinentry can reach the desktop. The private bus is explicit.
+    let connection = match std::env::var(PRIVATE_BUS_ENV) {
+        Ok(address) => Builder::address(address.as_str()).build().await?,
+        Err(_) => Builder::session().build().await?,
+    };
     service::Service::init(store.clone(), &connection).await?;
 
     let name = WellKnownName::try_from(WELL_KNOWN_NAME)

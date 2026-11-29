@@ -7,10 +7,12 @@ use zbus::{
 
 use crate::{
     secret_service::{
+        map_secret_store_error,
         objects::{Collection, Item},
         paths,
         session::{map_store_error, spawn_cleanup, Session},
         transfer::{Secret, Transfer},
+        SecretError,
     },
     store::{validate_alias, Store},
 };
@@ -202,15 +204,17 @@ impl Service {
     async fn unlock(
         &self,
         objects: Vec<OwnedObjectPath>,
-    ) -> fdo::Result<(Vec<OwnedObjectPath>, OwnedObjectPath)> {
+    ) -> std::result::Result<(Vec<OwnedObjectPath>, OwnedObjectPath), SecretError> {
+        self.store.unlock().await.map_err(map_secret_store_error)?;
         Ok((objects, paths::empty()))
     }
 
     async fn lock(
         &self,
-        _objects: Vec<OwnedObjectPath>,
+        objects: Vec<OwnedObjectPath>,
     ) -> fdo::Result<(Vec<OwnedObjectPath>, OwnedObjectPath)> {
-        Ok((Vec::new(), paths::empty()))
+        self.store.lock();
+        Ok((objects, paths::empty()))
     }
 
     async fn change_lock(&self, _collection: OwnedObjectPath) -> fdo::Result<OwnedObjectPath> {
@@ -223,7 +227,7 @@ impl Service {
         session: OwnedObjectPath,
         #[zbus(header)] header: Header<'_>,
         #[zbus(object_server)] object_server: &ObjectServer,
-    ) -> fdo::Result<HashMap<OwnedObjectPath, Secret>> {
+    ) -> std::result::Result<HashMap<OwnedObjectPath, Secret>, SecretError> {
         let session = object_server
             .interface::<_, Session>(&session)
             .await
@@ -242,7 +246,7 @@ impl Service {
                 .store
                 .read_secret(&item.collection_id, &item.item_id)
                 .await
-                .map_err(map_store_error)?;
+                .map_err(map_secret_store_error)?;
             out.insert(path, session.encrypt(&plaintext[..], &header)?);
         }
         Ok(out)

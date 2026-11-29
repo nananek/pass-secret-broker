@@ -7,9 +7,10 @@ use zbus::{
 
 use crate::{
     secret_service::{
-        paths,
+        map_secret_store_error, paths,
         session::{map_store_error, Session},
         transfer::Secret,
+        SecretError,
     },
     store::Store,
 };
@@ -225,7 +226,7 @@ impl Collection {
 
     #[zbus(property)]
     async fn locked(&self) -> bool {
-        false
+        self.store.is_locked()
     }
 
     #[zbus(property)]
@@ -269,7 +270,7 @@ impl Item {
         session: ObjectPath<'_>,
         #[zbus(header)] header: Header<'_>,
         #[zbus(object_server)] object_server: &ObjectServer,
-    ) -> fdo::Result<(Secret,)> {
+    ) -> std::result::Result<(Secret,), SecretError> {
         let session = object_server
             .interface::<_, Session>(&session)
             .await
@@ -280,7 +281,7 @@ impl Item {
             .store
             .read_secret(&self.collection_id, &self.item_id)
             .await
-            .map_err(map_store_error)?;
+            .map_err(map_secret_store_error)?;
         Ok((session.encrypt(&plaintext[..], &header)?,))
     }
 
@@ -389,7 +390,7 @@ impl Item {
 
     #[zbus(property)]
     async fn locked(&self) -> bool {
-        false
+        self.store.is_locked()
     }
 
     #[zbus(property)]

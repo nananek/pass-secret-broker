@@ -81,6 +81,13 @@ mod imp {
             #[arg(long)]
             expect: String,
         },
+        /// Read the Locked property of an item.
+        ItemLocked {
+            #[arg(long)]
+            path: String,
+        },
+        /// Collect every item from SearchItems and call Service.Unlock.
+        UnlockItems,
         /// Open a DH session and print the server public key length.
         CheckDh,
         /// Subscribe to Ping, register the caller, trigger Emit, then print
@@ -454,6 +461,69 @@ mod imp {
                         } else {
                             println!("MISMATCH");
                         }
+                    }
+                    Err(e) => print_error(e),
+                }
+            }
+            Mode::ItemLocked { path } => {
+                let path = OwnedObjectPath::try_from(path.as_str())?;
+                let reply = connection
+                    .call_method(
+                        Some("org.freedesktop.secrets"),
+                        path.as_str(),
+                        Some("org.freedesktop.DBus.Properties"),
+                        "Get",
+                        &("org.freedesktop.Secret.Item", "Locked"),
+                    )
+                    .await;
+                match reply {
+                    Ok(msg) => {
+                        let (value,): (OwnedVariant,) = msg.body().deserialize()?;
+                        let locked = value.downcast_ref::<bool>().map_err(|e| e.to_string())?;
+                        println!("LOCKED {locked}");
+                    }
+                    Err(e) => print_error(e),
+                }
+            }
+            Mode::UnlockItems => {
+                let reply = connection
+                    .call_method(
+                        Some("org.freedesktop.secrets"),
+                        "/org/freedesktop/secrets",
+                        Some("org.freedesktop.Secret.Service"),
+                        "SearchItems",
+                        &(HashMap::<String, String>::new(),),
+                    )
+                    .await;
+                let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = match reply {
+                    Ok(msg) => msg.body().deserialize()?,
+                    Err(e) => {
+                        print_error(e);
+                        return Ok(());
+                    }
+                };
+                let objects: Vec<OwnedObjectPath> = unlocked.into_iter().chain(locked).collect();
+                let reply = connection
+                    .call_method(
+                        Some("org.freedesktop.secrets"),
+                        "/org/freedesktop/secrets",
+                        Some("org.freedesktop.Secret.Service"),
+                        "Unlock",
+                        &(objects,),
+                    )
+                    .await;
+                match reply {
+                    Ok(msg) => {
+                        let (objects, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) =
+                            msg.body().deserialize()?;
+                        println!(
+                            "UNLOCKED {} PROMPT {prompt}",
+                            objects
+                                .iter()
+                                .map(|p| p.to_string())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        );
                     }
                     Err(e) => print_error(e),
                 }

@@ -191,6 +191,12 @@ impl TestEnv {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod .gpg-id");
     }
 
+    fn install_gpg(&self, script: &str) {
+        let path = self._tmp.path().join("bin/gpg");
+        fs::write(&path, script).expect("write fake gpg");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod fake gpg");
+    }
+
     fn command(&self) -> Command {
         let mut cmd = Command::new(client_bin());
         cmd.env("DBUS_SESSION_BUS_ADDRESS", &self.address)
@@ -838,6 +844,114 @@ fn audit_log_excludes_secret_values() {
     for value in [secret, label, "audit-attribute-value"] {
         assert!(!log.contains(value), "broker log leaked {value:?}:\n{log}");
     }
+}
+
+#[test]
+fn locked_store_reports_is_locked_and_unlock_prompts() {
+    let env = TestEnv::new(&internal_config(&["joplin"]));
+    env.create_store("joplin");
+    env.seed_gpg_id("joplin");
+
+    let created = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "create-item",
+        "--collection",
+        "/org/freedesktop/secrets/collection/Default",
+        "--label",
+        "locked item",
+        "--secret",
+        "secret-value",
+    ]);
+    assert!(created.starts_with("ITEM "), "{created}");
+    let item = created.split_whitespace().nth(1).unwrap();
+
+    // A fresh store has not decrypted anything yet, so it must not claim to be
+    // unlocked. Clients use this property to decide to call Unlock.
+    let locked = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "item-locked",
+        "--path",
+        item,
+    ]);
+    assert_eq!(locked.trim(), "LOCKED true", "{locked}");
+
+    // The card is locked until pin-ok exists. Every failed decrypt records
+    // that gpg tried to prompt, which a real gpg-agent would turn into a
+    // pinentry dialog for the PGP card PIN.
+    let asked = env._tmp.path().join("pin-asked");
+    let ready = env._tmp.path().join("pin-ok");
+    env.install_gpg(&format!(
+        r#"#!/bin/sh
+case " $* " in
+  *--encrypt*) data=$(cat); printf 'ENC:%s' "$data" ;;
+  *--decrypt*)
+    data=$(cat)
+    if [ ! -e "{}" ]; then
+      : > "{}"
+      echo 'gpg: public key decryption failed: Bad PIN' >&2
+      exit 2
+    fi
+    printf '%s' "${{data#ENC:}}" ;;
+  *) exit 9 ;;
+esac
+"#,
+        ready.display(),
+        asked.display(),
+    ));
+
+    // Unlock itself must run gpg (and therefore pinentry); do not rely on a
+    // previous GetSecret to have prompted.
+    let unlock = env.client(&["--app", "joplin", "--register", "unlock-items"]);
+    assert!(
+        unlock.contains("org.freedesktop.Secret.Error.IsLocked"),
+        "Unlock hid a rejected PIN: {unlock}"
+    );
+    assert!(asked.exists(), "Unlock did not try to ask for the card PIN");
+
+    let read = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "get-secret-internal",
+        "--path",
+        item,
+        "--expect",
+        "secret-value",
+    ]);
+    assert!(
+        read.contains("org.freedesktop.Secret.Error.IsLocked"),
+        "a locked item did not produce IsLocked: {read}"
+    );
+
+    fs::write(&ready, b"ok").expect("write pin-ok");
+    let unlock = env.client(&["--app", "joplin", "--register", "unlock-items"]);
+    assert!(unlock.starts_with("UNLOCKED "), "{unlock}");
+
+    let locked = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "item-locked",
+        "--path",
+        item,
+    ]);
+    assert_eq!(locked.trim(), "LOCKED false", "{locked}");
+
+    let read = env.client(&[
+        "--app",
+        "joplin",
+        "--register",
+        "get-secret-internal",
+        "--path",
+        item,
+        "--expect",
+        "secret-value",
+    ]);
+    assert_eq!(read.trim(), "MATCH", "{read}");
 }
 
 #[test]
