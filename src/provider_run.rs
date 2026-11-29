@@ -1,5 +1,6 @@
 use std::{
-    os::unix::fs::{FileTypeExt, PermissionsExt},
+    io::Write,
+    os::unix::fs::{FileTypeExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -194,8 +195,32 @@ fn write_bus_config(path: &Path, socket: &Path) -> Result<()> {
 </busconfig>
 "#
     );
-    std::fs::write(path, config)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    // Never follow a pre-existing symlink or hardlink. The runtime directory
+    // is shared with the broker and, on a misconfigured sandbox, may be
+    // writable by the app. Removing the old path first keeps rename semantics
+    // out of the write path; create_new then fails closed if the name is
+    // recreated as a symlink or FIFO between the two calls.
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(Error::Provider(format!(
+                "cannot replace {}: {e}",
+                path.display()
+            )))
+        }
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| Error::Provider(format!("cannot create {}: {e}", path.display())))?;
+    file.write_all(config.as_bytes())
+        .map_err(|e| Error::Provider(format!("cannot write {}: {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| Error::Provider(format!("cannot sync {}: {e}", path.display())))?;
     Ok(())
 }
 
@@ -244,5 +269,28 @@ mod tests {
             xml_escape("/run/a&b/<c>/\"d\""),
             "/run/a&amp;b/&lt;c&gt;/&quot;d&quot;"
         );
+    }
+
+    #[test]
+    fn bus_config_write_does_not_follow_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim");
+        let link = tmp.path().join("testapp.bus.conf");
+        std::fs::write(&victim, "ORIGINAL-CONTENT\n").unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        write_bus_config(&link, Path::new("/run/user/1000/testapp.bus")).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "ORIGINAL-CONTENT\n"
+        );
+        assert!(!std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::read_to_string(&link)
+            .unwrap()
+            .contains("<busconfig>"));
     }
 }
