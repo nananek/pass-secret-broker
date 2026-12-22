@@ -31,7 +31,7 @@ path = "tests/support/psb-proc-helper.rs"
 required-features = ["test-support"]
 
 [dependencies]
-aes = "0.8"
+aes = "0.9"
 cbc = { version = "0.1", features = ["std"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
