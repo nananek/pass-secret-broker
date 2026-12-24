@@ -1,10 +1,7 @@
 use std::sync::LazyLock;
 
 use aes::{
-    cipher::{
-        block_padding::Pkcs7, generic_array::GenericArray, BlockDecryptMut, BlockEncryptMut,
-        KeyIvInit,
-    },
+    cipher::{block_padding::Pkcs7, BlockModeDecrypt, BlockModeEncrypt, KeyIvInit},
     Aes128,
 };
 use hkdf::Hkdf;
@@ -95,9 +92,9 @@ impl Transfer {
                 if secret.parameters.len() != 16 {
                     return Err(Error::InvalidInput("DH IV must be 16 bytes".into()));
                 }
-                let iv = GenericArray::from_slice(&secret.parameters);
-                let plain = Aes128CbcDec::new(GenericArray::from_slice(&dh.key), iv)
-                    .decrypt_padded_vec_mut::<Pkcs7>(&secret.value)
+                let plain = Aes128CbcDec::new_from_slices(&dh.key, &secret.parameters)
+                    .map_err(|_| Error::InvalidInput("DH IV must be 16 bytes".into()))?
+                    .decrypt_padded_vec::<Pkcs7>(&secret.value)
                     .map_err(|_| Error::InvalidInput("invalid encrypted secret".into()))?;
                 Ok(Zeroizing::new(plain))
             }
@@ -114,11 +111,9 @@ impl Transfer {
             }),
             Self::Dh(dh) => {
                 let iv: [u8; 16] = OsRng.gen();
-                let ciphertext = Aes128CbcEnc::new(
-                    GenericArray::from_slice(&dh.key),
-                    GenericArray::from_slice(&iv),
-                )
-                .encrypt_padded_vec_mut::<Pkcs7>(value);
+                let ciphertext = Aes128CbcEnc::new_from_slices(&dh.key, &iv)
+                    .map_err(|_| Error::Internal("invalid DH key or IV length".into()))?
+                    .encrypt_padded_vec::<Pkcs7>(value);
                 Ok(Secret {
                     session: session.clone(),
                     parameters: iv.to_vec(),
