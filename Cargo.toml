@@ -35,7 +35,7 @@ aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-util = "0.3"
-hkdf = "0.12"
+hkdf = "0.13"
 libc = "0.2"
 num-bigint = "0.5"
 num-traits = "0.2"
