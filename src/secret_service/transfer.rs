@@ -7,7 +7,7 @@ use aes::{
 use hkdf::Hkdf;
 use num_bigint::BigUint;
 use num_traits::One;
-use rand::{rngs::OsRng, Rng, RngCore};
+use rand::{rngs::SysRng, TryRng};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zbus::{OwnedObjectPath, Type};
@@ -63,7 +63,7 @@ impl Transfer {
 
         let mut private = [0u8; 128];
         loop {
-            OsRng.fill_bytes(&mut private);
+            fill_os_random(&mut private)?;
             if private.iter().any(|b| *b != 0) {
                 break;
             }
@@ -110,7 +110,8 @@ impl Transfer {
                 content_type: "text/plain".into(),
             }),
             Self::Dh(dh) => {
-                let iv: [u8; 16] = OsRng.gen();
+                let mut iv = [0u8; 16];
+                fill_os_random(&mut iv)?;
                 let ciphertext = Aes128CbcEnc::new_from_slices(&dh.key, &iv)
                     .map_err(|_| Error::Internal("invalid DH key or IV length".into()))?
                     .encrypt_padded_vec::<Pkcs7>(value);
@@ -123,6 +124,12 @@ impl Transfer {
             }
         }
     }
+}
+
+fn fill_os_random(dst: &mut [u8]) -> Result<()> {
+    SysRng
+        .try_fill_bytes(dst)
+        .map_err(|e| Error::Internal(format!("OS random source failed: {e}")))
 }
 
 fn pad_be(value: &BigUint) -> Result<Vec<u8>> {
@@ -154,7 +161,7 @@ mod tests {
     #[test]
     fn dh_round_trip() {
         let mut client_private = [0u8; 128];
-        OsRng.fill_bytes(&mut client_private);
+        fill_os_random(&mut client_private).unwrap();
         let client_private = BigUint::from_bytes_be(&client_private);
         let client_pub = pad_be(&BigUint::from(2u8).modpow(&client_private, &DH_PRIME)).unwrap();
         let (server, server_pub) = Transfer::dh(&client_pub).unwrap();
@@ -174,7 +181,7 @@ mod tests {
     #[test]
     fn dh_rejects_bad_iv() {
         let mut client_private = [0u8; 128];
-        OsRng.fill_bytes(&mut client_private);
+        fill_os_random(&mut client_private).unwrap();
         let client_private = BigUint::from_bytes_be(&client_private);
         let client_pub = pad_be(&BigUint::from(2u8).modpow(&client_private, &DH_PRIME)).unwrap();
         let (server, _) = Transfer::dh(&client_pub).unwrap();
