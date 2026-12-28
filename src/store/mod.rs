@@ -14,7 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use rand::{distributions::Alphanumeric, Rng};
+use rand::distr::{Alphanumeric, SampleString};
 use tokio::sync::Mutex;
 use tracing::warn;
 use zeroize::Zeroizing;
@@ -835,11 +835,7 @@ fn scan_store(root: i32) -> Result<ScanResult> {
 }
 
 fn random_id(len: usize) -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(len)
-        .map(char::from)
-        .collect()
+    Alphanumeric.sample_string(&mut rand::rng(), len)
 }
 
 fn now() -> u64 {
